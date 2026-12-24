@@ -45,3 +45,5 @@ jobs:
         run: node test/test-transport-telemetry.js
       - name: Remote transport regressions
         run: node test/test-remote-transport.js
+      - name: Tool call telemetry regressions
+        run: node test/test-transport-tool-call-telemetry.js
