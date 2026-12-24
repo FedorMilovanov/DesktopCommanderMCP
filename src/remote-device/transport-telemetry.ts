@@ -7,6 +7,7 @@ const OUTCOMES = [
     'selected', 'observed', 'started',
     'mqtt', 'broadcast', 'recovery',
     'success', 'tool_error', 'exception', 'timeout',
+    'confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejection_reported',
 ] as const;
 
 export type TransportOutcome = typeof OUTCOMES[number];
@@ -22,6 +23,7 @@ type TransportObservation = {
     toolName?: string;
     operation?: string;
     operationId?: string;
+    durationMs?: number;
     /** Who claimed the call (call_claimed): MQTT, Broadcast, or the scan for waiting calls. */
     claimedBy?: 'mqtt' | 'broadcast' | 'recovery';
 };
@@ -53,6 +55,8 @@ export function observeTransport(input: TransportObservation) {
                 input.toolName.length <= 128 ? { tool_name: input.toolName } : {}),
             ...(typeof input.operation === 'string' && input.operation ? { operation: input.operation } : {}),
             ...(typeof operationId === 'string' && operationId ? { operation_id: operationId } : {}),
+            ...(Number.isFinite(input.durationMs) && typeof input.durationMs === 'number'
+                ? { duration_ms: Math.min(86_400_000, Math.max(0, Math.floor(input.durationMs))) } : {}),
             ...(input.claimedBy ? { claimed_by: input.claimedBy } : {}),
             observation_id: observationId,
             source_process_id: PROCESS_ID,
