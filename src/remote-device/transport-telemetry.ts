@@ -7,7 +7,7 @@ const OUTCOMES = [
     'selected', 'observed', 'started',
     'mqtt', 'broadcast', 'recovery',
     'success', 'tool_error', 'exception', 'timeout',
-    'confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejection_reported',
+    'confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejected', 'rejection_reported',
 ] as const;
 
 export type TransportOutcome = typeof OUTCOMES[number];
