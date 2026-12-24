@@ -74,6 +74,12 @@ assert.equal(observeTransport({ stage: 42, callId: 'call-1', deviceId: 'device-1
 for (const userId of [undefined, '', ' ', 'x'.repeat(129)]) {
     assert.equal(observeTransport({ stage: 'execution_start', callId: 'call-1', deviceId: 'device-1', userId }), null);
 }
+const clampedDuration = observeTransport({ stage: 'operation_end', callId: 'call-1', deviceId: 'device-1',
+    userId: 'user-1', operation: 'result_write', operationId: start.operation_id, durationMs: 99_999_999 });
+assert.equal(clampedDuration.duration_ms, 86_400_000, 'duration is capped at one day');
+const negativeDuration = observeTransport({ stage: 'operation_end', callId: 'call-1', deviceId: 'device-1',
+    userId: 'user-1', operation: 'result_write', operationId: start.operation_id, durationMs: -5 });
+assert.equal(negativeDuration.duration_ms, 0, 'negative duration is clamped to zero');
 
 // Capture the actual /mp/collect body without making a network request.
 const originalRequest = https.request;
@@ -328,6 +334,9 @@ try {
     // Wait for a later receipt because transport events are sent asynchronously.
     received('after-writes');
     await waitUntil(() => sent.some(body => body.events[0].params.call_id === 'after-writes'), 3000, 'receipt after result writes');
+    await waitUntil(() => sent.flatMap(body => body.events).filter(event =>
+        event.params?.operation === 'result_write' && event.params.stage === 'operation_end').length >= 16,
+        3000, 'all result-write telemetry end events');
     const events = sent.flatMap(body => body.events);
     const resultWriteEvents = events.filter(event => event.params?.operation === 'result_write');
     const resultWriteStarts = resultWriteEvents.filter(event => event.params.stage === 'operation_start');
