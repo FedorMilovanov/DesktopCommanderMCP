@@ -1572,6 +1572,18 @@ export class RemoteChannel {
 
         const { error, count, status: httpStatus } = response;
         if (error) {
+            // Use a text-only receipt only for known deterministic rejections:
+            // PostgreSQL JSONB (400/22P05) and body-too-large (413). status=0,
+            // 5xx, and other errors have ambiguous commit outcomes and must not
+            // trigger another terminal PATCH.
+            const deterministicRejection =
+                (httpStatus === 400 && error.code === '22P05') ||
+                httpStatus === 413; // Request Entity Too Large: the gateway rejected the body before commit.
+            const shouldWriteFallback = deterministicRejection && result !== null && status !== 'failed';
+
+            // Close the PATCH timing as soon as its outcome is known. Do this
+            // before telemetry delivery or a separate fallback write can add latency.
+            finishWrite(deterministicRejection ? 'rejected' : 'unknown');
             console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
             await captureRemote('remote_channel_update_call_result_error', {
                 outcome: 'unknown',
@@ -1581,20 +1593,10 @@ export class RemoteChannel {
                 httpStatus,
             }).catch(() => {});
 
-            // Use a text-only receipt only for known deterministic rejections:
-            // PostgreSQL JSONB (400/22P05) and body-too-large (413). status=0,
-            // 5xx, and other errors have ambiguous commit outcomes and must not
-            // trigger another terminal PATCH.
-            const deterministicRejection =
-                (httpStatus === 400 && error.code === '22P05') ||
-                httpStatus === 413; // Request Entity Too Large: the gateway rejected the body before commit.
-            if (deterministicRejection && result !== null && status !== 'failed') {
+            if (shouldWriteFallback) {
                 const fallbackMessage = httpStatus === 413
                     ? 'Result too large to store'
                     : 'Result could not be stored (PostgreSQL 22P05)';
-                // This PATCH is now known to have been rejected. Close its
-                // timing before starting the separate text-only fallback write.
-                finishWrite('rejected');
                 const fallback = await this.updateCallResult(
                     callId,
                     'failed',
@@ -1603,7 +1605,6 @@ export class RemoteChannel {
                 );
                 return fallback === 'confirmed' ? 'rejection_reported' : fallback;
             }
-            finishWrite('unknown');
             return 'unknown';
         }
 
