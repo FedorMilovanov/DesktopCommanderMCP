@@ -49,6 +49,7 @@ assert.equal(end.operation_id, start.operation_id);
 assert.equal(end.call_id, receipt.call_id);
 assert.equal(end.stage, 'operation_end');
 assert.equal(end.operation, 'result_write');
+assert.equal('duration_ms' in end, false, 'duration is emitted only when supplied');
 assert.equal(start.tool_name, 'read_file');
 assert.equal(end.tool_name, 'read_file');
 assert.equal('monotonic_ms' in start, false);
@@ -328,6 +329,41 @@ try {
     received('after-writes');
     await waitUntil(() => sent.some(body => body.events[0].params.call_id === 'after-writes'), 3000, 'receipt after result writes');
     const events = sent.flatMap(body => body.events);
+    const resultWriteEvents = events.filter(event => event.params?.operation === 'result_write');
+    const resultWriteStarts = resultWriteEvents.filter(event => event.params.stage === 'operation_start');
+    const resultWriteEnds = resultWriteEvents.filter(event => event.params.stage === 'operation_end');
+    assert.equal(resultWriteStarts.length, 16, 'each result PATCH attempt emits one start event');
+    assert.equal(resultWriteEnds.length, 16, 'each result PATCH attempt emits one end event');
+    for (const endEvent of resultWriteEnds) {
+        const matchingStart = resultWriteStarts.find(startEvent =>
+            startEvent.params.call_id === endEvent.params.call_id &&
+            startEvent.params.operation_id === endEvent.params.operation_id);
+        assert.ok(matchingStart, 'every result-write end correlates to its start');
+        assert.equal(endEvent.params.operation_id, matchingStart.params.observation_id);
+        assert.ok(Number.isInteger(endEvent.params.duration_ms));
+        assert.ok(endEvent.params.duration_ms >= 0 && endEvent.params.duration_ms <= 86_400_000);
+        assert.ok(['confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejection_reported'].includes(endEvent.params.outcome));
+        assert.equal('result' in endEvent.params, false);
+        assert.equal('tool_args' in endEvent.params, false);
+        assert.equal('error_message' in endEvent.params, false);
+    }
+    const outcomesFor = callId => resultWriteEnds.filter(event => event.params.call_id === callId)
+        .map(event => event.params.outcome).sort();
+    assert.deepEqual(outcomesFor('broadcast'), ['confirmed']);
+    assert.deepEqual(outcomesFor('missing'), ['not_applied']);
+    assert.deepEqual(outcomesFor('unconfirmed'), ['unconfirmed']);
+    assert.deepEqual(outcomesFor('write-error'), ['unknown']);
+    assert.deepEqual(outcomesFor('lost-response'), ['unknown']);
+    assert.deepEqual(outcomesFor('rejected-fetch'), ['unknown']);
+    assert.deepEqual(outcomesFor('server-error'), ['unknown']);
+    assert.deepEqual(outcomesFor('no-commit-response'), ['unknown']);
+    assert.deepEqual(outcomesFor('fallback'), ['confirmed', 'rejection_reported']);
+    assert.deepEqual(outcomesFor('too-large'), ['confirmed', 'rejection_reported']);
+    assert.deepEqual(outcomesFor('fallback-lost'), ['unknown', 'unknown']);
+    assert.ok(!events.some(event => event.params?.operation === 'result_write' &&
+        JSON.stringify(event.params).includes('private error text')));
+    assert.ok(!events.some(event => event.params?.operation === 'result_write' &&
+        JSON.stringify(event.params).includes('private persistence details')));
     assert.ok(events.some(event => event.name === 'tool_call_completed' && event.params.call_id === 'broadcast'));
     assert.ok(!events.some(event => event.name === 'publish_from_device'));
 } finally {
