@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - 'validation/**'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       commit:
@@ -29,7 +31,7 @@ jobs:
       - name: Checkout exact candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Node.js 22
         uses: actions/setup-node@v4
