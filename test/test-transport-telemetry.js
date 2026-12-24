@@ -351,7 +351,7 @@ try {
         assert.equal(endEvent.params.operation_id, matchingStart.params.observation_id);
         assert.ok(Number.isInteger(endEvent.params.duration_ms));
         assert.ok(endEvent.params.duration_ms >= 0 && endEvent.params.duration_ms <= 86_400_000);
-        assert.ok(['confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejection_reported'].includes(endEvent.params.outcome));
+        assert.ok(['confirmed', 'not_applied', 'unconfirmed', 'unknown', 'rejected'].includes(endEvent.params.outcome));
         assert.equal('result' in endEvent.params, false);
         assert.equal('tool_args' in endEvent.params, false);
         assert.equal('error_message' in endEvent.params, false);
@@ -366,9 +366,9 @@ try {
     assert.deepEqual(outcomesFor('rejected-fetch'), ['unknown']);
     assert.deepEqual(outcomesFor('server-error'), ['unknown']);
     assert.deepEqual(outcomesFor('no-commit-response'), ['unknown']);
-    assert.deepEqual(outcomesFor('fallback'), ['confirmed', 'rejection_reported']);
-    assert.deepEqual(outcomesFor('too-large'), ['confirmed', 'rejection_reported']);
-    assert.deepEqual(outcomesFor('fallback-lost'), ['unknown', 'unknown']);
+    assert.deepEqual(outcomesFor('fallback'), ['confirmed', 'rejected']);
+    assert.deepEqual(outcomesFor('too-large'), ['confirmed', 'rejected']);
+    assert.deepEqual(outcomesFor('fallback-lost'), ['rejected', 'unknown']);
     assert.ok(!events.some(event => event.params?.operation === 'result_write' &&
         JSON.stringify(event.params).includes('private error text')));
     assert.ok(!events.some(event => event.params?.operation === 'result_write' &&
