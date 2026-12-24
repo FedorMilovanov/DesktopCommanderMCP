@@ -1526,6 +1526,30 @@ export class RemoteChannel {
             );
         }
 
+        const writeStartedAt = Date.now();
+        const writeObservation = observeTransport({
+            stage: 'operation_start',
+            operation: 'result_write',
+            callId,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+        });
+        let writeFinished = false;
+        const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported') => {
+            if (writeFinished) return;
+            writeFinished = true;
+            observeTransport({
+                stage: 'operation_end',
+                operation: 'result_write',
+                operationId: writeObservation?.operation_id,
+                durationMs: Math.min(86_400_000, Math.max(0, Date.now() - writeStartedAt)),
+                outcome,
+                callId,
+                deviceId: this.deviceId,
+                userId: this.user?.id,
+            });
+        };
+
         let response: { error: any; count: number | null; status: number };
         try {
             response = await this.client
@@ -1535,6 +1559,7 @@ export class RemoteChannel {
         } catch (writeError: any) {
             // The request may have committed before the response was lost.
             // Never issue a second terminal PATCH for an ambiguous outcome.
+            finishWrite('unknown');
             console.error('[DEBUG] Result write outcome unknown (transport failure).');
             await captureRemote('remote_channel_update_call_result_unknown', {
                 outcome: 'unknown',
@@ -1573,14 +1598,24 @@ export class RemoteChannel {
                     null,
                     fallbackMessage,
                 );
-                return fallback === 'confirmed' ? 'rejection_reported' : fallback;
+                const outcome = fallback === 'confirmed' ? 'rejection_reported' : fallback;
+                finishWrite(outcome);
+                return outcome;
             }
+            finishWrite('unknown');
             return 'unknown';
         }
 
         console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
-        if (count === 1) return 'confirmed';
-        if (count === 0) return 'not_applied';
+        if (count === 1) {
+            finishWrite('confirmed');
+            return 'confirmed';
+        }
+        if (count === 0) {
+            finishWrite('not_applied');
+            return 'not_applied';
+        }
+        finishWrite('unconfirmed');
         return 'unconfirmed';
     }
     /**
