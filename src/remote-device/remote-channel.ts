@@ -1535,7 +1535,7 @@ export class RemoteChannel {
             userId: this.user?.id,
         });
         let writeFinished = false;
-        const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported') => {
+        const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejected') => {
             if (writeFinished) return;
             writeFinished = true;
             observeTransport({
@@ -1592,15 +1592,16 @@ export class RemoteChannel {
                 const fallbackMessage = httpStatus === 413
                     ? 'Result too large to store'
                     : 'Result could not be stored (PostgreSQL 22P05)';
+                // This PATCH is now known to have been rejected. Close its
+                // timing before starting the separate text-only fallback write.
+                finishWrite('rejected');
                 const fallback = await this.updateCallResult(
                     callId,
                     'failed',
                     null,
                     fallbackMessage,
                 );
-                const outcome = fallback === 'confirmed' ? 'rejection_reported' : fallback;
-                finishWrite(outcome);
-                return outcome;
+                return fallback === 'confirmed' ? 'rejection_reported' : fallback;
             }
             finishWrite('unknown');
             return 'unknown';
