@@ -1,6 +1,9 @@
 name: Targeted result persistence regressions
 
 on:
+  push:
+    branches:
+      - 'validation/**'
   workflow_dispatch:
     inputs:
       commit:
@@ -26,7 +29,7 @@ jobs:
       - name: Checkout exact candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.commit }}
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
       - name: Node.js 22
         uses: actions/setup-node@v4
