@@ -31,7 +31,9 @@ try {
   const checksAtResolve = new Map();
   const timingAtResolve = new Map();
   const settled = await Promise.allSettled(ids.map(async id => {
-    const command = `"${process.execPath}" "${fixture}" ${id}`;
+    const command = process.platform === 'win32'
+      ? `""${process.execPath}" "${fixture}" ${id}"`
+      : `"${process.execPath}" "${fixture}" ${id}`;
     const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
     const result = await tm.executeCommand(command, 2_000, shell, true, 2_000);
     if (result.pid > 0) pids.push(result.pid);

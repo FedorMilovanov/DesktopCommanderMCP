@@ -19,7 +19,9 @@ const missingShell = process.platform === 'win32'
 
 try {
   const results = await Promise.all(ids.map(async id => {
-    const command = `"${process.execPath}" "${fixture}" ${id}`;
+    const command = process.platform === 'win32'
+      ? `""${process.execPath}" "${fixture}" ${id}"`
+      : `"${process.execPath}" "${fixture}" ${id}`;
     const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
     return tm.executeCommand(command, 2_000, shell, true, 2_000);
   }).concat([
