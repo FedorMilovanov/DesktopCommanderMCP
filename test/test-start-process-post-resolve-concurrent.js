@@ -27,20 +27,27 @@ const ids = ['A', 'B', 'C', 'D'];
 const pids = [];
 
 try {
-  const started = await Promise.all(ids.map(id => {
+  const snapshots = new Map();
+  const checksAtResolve = new Map();
+  const timingAtResolve = new Map();
+  const settled = await Promise.allSettled(ids.map(async id => {
     const command = `node "${fixture}" ${id}`;
     const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
-    return tm.executeCommand(command, 2_000, shell, true, 2_000);
-  }));
-
-  for (const result of started) {
+    const result = await tm.executeCommand(command, 2_000, shell, true, 2_000);
+    if (result.pid > 0) pids.push(result.pid);
     assert.ok(result.pid > 0, 'each concurrent child should return a PID');
     assert.ok(result.timingInfo, 'each concurrent child should return timing information');
-    pids.push(result.pid);
-  }
-
-  const snapshots = new Map(pids.map(pid => [pid, tm.captureOutputSnapshot(pid)]));
-  const checksAtResolve = new Map(pids.map(pid => [pid, tm.stateChecks.get(pid) ?? 0]));
+    const snapshot = tm.captureOutputSnapshot(result.pid);
+    assert.ok(snapshot, 'each session should have an output snapshot');
+    snapshots.set(result.pid, snapshot);
+    checksAtResolve.set(result.pid, tm.stateChecks.get(result.pid) ?? 0);
+    timingAtResolve.set(result.pid, result.timingInfo.outputEvents?.length ?? 0);
+    return result;
+  }));
+  const failed = settled.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  const started = settled.map(result => result.value);
+  const orderedPids = started.map(result => result.pid);
   const observed = new Map(pids.map(pid => [pid, '']));
   const deadline = Date.now() + 5_000;
 
@@ -59,7 +66,7 @@ try {
 
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i];
-    const pid = pids[i];
+    const pid = orderedPids[i];
     const output = observed.get(pid);
 
     assert.match(output, new RegExp(`OUT-${id}`), `session ${id} should retain its stdout`);
@@ -70,6 +77,8 @@ try {
       assert.doesNotMatch(output, new RegExp(`ERR-${otherId}`), `session ${id} must not contain session ${otherId} stderr`);
     }
 
+    assert.equal(started[i].timingInfo.outputEvents?.length ?? 0, timingAtResolve.get(pid),
+      `session ${id} must not collect timing events after resolve`);
     assert.equal(
       tm.stateChecks.get(pid) ?? 0,
       checksAtResolve.get(pid),
