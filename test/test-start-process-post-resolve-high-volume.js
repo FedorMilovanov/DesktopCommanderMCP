@@ -3,7 +3,7 @@
 /**
  * Sustained post-resolve output must remain readable across the 50 MiB cap.
  * This also verifies that eviction adjusts a reader's cursor: five MiB are
- * read before the later 48 MiB forces three old lines out of the buffer.
+ * read before the later 48 MiB forces previously read lines out of the buffer.
  */
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -67,6 +67,7 @@ try {
       tail
       && (tail.evictedLines ?? 0) > 0
       && tail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-END'))
+      && tail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-STDERR'))
     ) break;
     await sleep(50);
   }
