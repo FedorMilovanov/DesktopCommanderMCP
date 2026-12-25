@@ -56,10 +56,10 @@ try {
       observed.set(pid, tm.readOutputSince(pid, snapshots.get(pid))?.output ?? '');
     }
 
-    const allHaveBothStreams = [...observed.values()].every(output =>
-      ids.some(id => output.includes(`OUT-${id}`))
-      && ids.some(id => output.includes(`ERR-${id}`))
-    );
+    const allHaveBothStreams = orderedPids.every((pid, i) => {
+      const output = observed.get(pid) ?? '';
+      return output.includes(`OUT-${ids[i]}`) && output.includes(`ERR-${ids[i]}`);
+    });
     if (allHaveBothStreams) break;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
