@@ -32,7 +32,7 @@ try {
   const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'post-resolve-output.js');
   // The fixture prints a real prompt first so start_process resolves immediately,
   // then keeps producing output that is guaranteed to arrive after that response.
-  const command = `node "${fixture}"`;
+  const command = `"${process.execPath}" "${fixture}"`;
   const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
   const started = await tm.executeCommand(command, 2_000, shell, true, 2_000);
   pid = started.pid;
