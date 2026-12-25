@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 
 /**
- * Sustained output after start_process resolves must remain readable while
- * the bounded session buffer evicts old lines. The completed wait must not
- * resume state detection or append to its already-returned timing events.
- *
- * This deliberately crosses the production 50 MiB per-session cap. It is
- * kept separate from the short post-resolve regression so the cost is clear.
+ * Sustained post-resolve output must remain readable across the 50 MiB cap.
+ * This also verifies that eviction adjusts a reader's cursor: five MiB are
+ * read before the later 48 MiB forces three old lines out of the buffer.
  */
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -34,17 +31,33 @@ try {
   const command = `node "${fixture}"`;
   const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
 
-  // The child deliberately waits before writing. The initial wait therefore
-  // resolves by timeout, independently of prompt detection and pipe timing.
   const started = await tm.executeCommand(command, 150, shell, true, 150);
   pid = started.pid;
   assert.ok(pid > 0, `expected a running child PID, got ${pid}`);
   assert.ok(started.timingInfo, 'collectTiming=true should return timingInfo');
 
+  const preludeDeadline = Date.now() + 10_000;
+  let prelude = null;
+  while (Date.now() < preludeDeadline) {
+    prelude = tm.readOutputPaginated(pid, -5, 5);
+    if (prelude && prelude.lines.filter(line => line.startsWith('PRE-RESOLVE-')).length === 5) break;
+    await sleep(50);
+  }
+  assert.ok(prelude, 'pre-resolve output should be readable');
+  assert.equal(
+    prelude.lines.filter(line => line.startsWith('PRE-RESOLVE-')).length,
+    5,
+    'all five pre-resolve lines should arrive before the later stream'
+  );
+
+  const initialPage = tm.readOutputPaginated(pid, 0, 10);
+  assert.equal(initialPage.readCount, 5, 'the initial page should consume all five pre-resolve lines');
+  assert.ok(initialPage.lines[0].startsWith('PRE-RESOLVE-000:'));
+  assert.ok(initialPage.lines[4].startsWith('PRE-RESOLVE-004:'));
+
   const checksAtResolve = tm.stateChecks;
   const timingEventsAtResolve = started.timingInfo.outputEvents?.length ?? 0;
-  const snapshotAtResolve = tm.captureOutputSnapshot(pid);
-  assert.ok(snapshotAtResolve, 'running child should have an output snapshot');
+  assert.ok(tm.captureOutputSnapshot(pid), 'running child should have an output snapshot');
 
   const deadline = Date.now() + 30_000;
   let tail = null;
@@ -66,23 +79,12 @@ try {
   );
   assert.ok(
     tail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-END')),
-    'the newest output should remain readable after eviction'
+    'the newest stdout output should remain readable after eviction'
   );
-  assert.ok(
-    tail.totalLines < 60,
-    'the retained line count should reflect bounded output rather than the full 52 MiB stream'
-  );
-  assert.equal(
-    MAX_BUFFERED_OUTPUT_CHARS,
-    50 * 1024 * 1024,
-    'the test must exercise the documented production output cap'
-  );
+  assert.ok(tail.totalLines < 60, 'the retained line count should reflect bounded output');
+  assert.equal(MAX_BUFFERED_OUTPUT_CHARS, 50 * 1024 * 1024);
 
-  assert.equal(
-    tm.stateChecks,
-    checksAtResolve,
-    'process-state detection must stay stopped during sustained post-resolve output'
-  );
+  assert.equal(tm.stateChecks, checksAtResolve, 'process-state detection must stay stopped after resolve');
   assert.equal(
     started.timingInfo.outputEvents?.length ?? 0,
     timingEventsAtResolve,
@@ -105,7 +107,31 @@ try {
     'stderr must remain readable after process completion and buffer eviction'
   );
 
-  console.log('post-resolve high-volume output/eviction passed');
+  // Eviction removes some of the five lines already read. The cursor must move
+  // back by exactly that count, leaving the first unread line at POST-RESOLVE-000.
+  assert.ok(
+    (tail.evictedLines ?? 0) > 0 && (tail.evictedLines ?? 0) < initialPage.readCount,
+    'eviction must remove some, but not all, of the previously read prelude'
+  );
+  const expectedReadFrom = initialPage.readCount - tail.evictedLines;
+  let page = tm.readOutputPaginated(pid, 0, 10);
+  assert.equal(page.readFrom, expectedReadFrom, 'the read cursor must be adjusted by the exact number of evicted lines');
+  assert.ok(page.lines[0].startsWith('POST-RESOLVE-000:'), 'pagination must resume at the first unread retained line');
+
+  let nextReadFrom = page.readFrom;
+  const pagedPrefixes = [];
+  while (page) {
+    assert.equal(page.readFrom, nextReadFrom, 'pages must be contiguous without skips or duplicates');
+    pagedPrefixes.push(...page.lines.map(line => line.slice(0, 80)));
+    nextReadFrom += page.readCount;
+    if (page.remaining === 0) break;
+    page = tm.readOutputPaginated(pid, 0, 10);
+  }
+  assert.equal(nextReadFrom, completedTail.totalLines, 'pagination should consume every retained line');
+  assert.ok(pagedPrefixes.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-END')));
+  assert.ok(pagedPrefixes.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-STDERR')));
+
+  console.log(`post-resolve high-volume/eviction/pagination passed (evicted ${tail.evictedLines} lines)`);
 } finally {
   if (pid && !tm.getProcessState(pid)?.isFinished) await tm.forceTerminate(pid);
 }
