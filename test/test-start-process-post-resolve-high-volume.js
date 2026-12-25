@@ -28,7 +28,7 @@ let pid;
 
 try {
   const fixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'post-resolve-high-volume.js');
-  const command = `node "${fixture}"`;
+  const command = `"${process.execPath}" "${fixture}"`;
   const shell = process.platform === 'win32' ? 'cmd.exe' : undefined;
 
   const started = await tm.executeCommand(command, 150, shell, true, 150);
