@@ -61,6 +61,10 @@ try {
   assert.ok(tail, 'session output should remain readable');
   assert.ok((tail.evictedLines ?? 0) > 0, 'the 50 MiB session cap should evict old output');
   assert.ok(
+    tail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-STDERR')),
+    'the newest stderr output should remain readable after eviction'
+  );
+  assert.ok(
     tail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-END')),
     'the newest output should remain readable after eviction'
   );
@@ -85,7 +89,23 @@ try {
     'returned timing events must remain unchanged during sustained post-resolve output'
   );
 
-  console.log(`✅ post-resolve high-volume output/eviction passed (evicted ${tail.evictedLines} lines)`);
+  const completionDeadline = Date.now() + 10_000;
+  let finalState = tm.getProcessState(pid);
+  while (!finalState?.isFinished && Date.now() < completionDeadline) {
+    await sleep(50);
+    finalState = tm.getProcessState(pid);
+  }
+  assert.ok(finalState?.isFinished, 'the fixture process should exit naturally after writing its output');
+
+  const completedTail = tm.readOutputPaginated(pid, -10, 10);
+  assert.ok(completedTail?.isComplete, 'output must remain readable after natural process completion');
+  assert.equal(completedTail.exitCode, 0, 'the fixture process should exit successfully');
+  assert.ok(
+    completedTail.lines.some(line => line.includes('POST-RESOLVE-HIGH-VOLUME-STDERR')),
+    'stderr must remain readable after process completion and buffer eviction'
+  );
+
+  console.log('post-resolve high-volume output/eviction passed');
 } finally {
-  if (pid) await tm.forceTerminate(pid);
+  if (pid && !tm.getProcessState(pid)?.isFinished) await tm.forceTerminate(pid);
 }
