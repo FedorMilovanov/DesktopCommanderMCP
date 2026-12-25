@@ -1180,6 +1180,89 @@ export class RemoteChannel {
         }
     }
 
+    /**
+     * Startup-only recovery for calls a previous process of this device claimed
+     * but never terminalized. A row left `executing` past its own `timeout_at`
+     * has no result: the writer is gone and the hosted deadline has passed, so
+     * the caller would otherwise wait out the full timeout for an answer that
+     * cannot arrive.
+     *
+     * The write is a compare-and-set on `status = 'executing'`, so it can never
+     * overwrite a `completed`/`failed` row that a late write or the backend
+     * reconciliation terminalized first. It never re-executes the tool: a
+     * restarted process cannot know whether the previous one ran it, and
+     * re-running a non-idempotent tool is worse than an honest failure.
+     *
+     * Runs once per process start, never on reconnect: an `executing` row owned
+     * by a live process is that process's in-flight call, not stale work.
+     */
+    async recoverStaleExecutingCalls(): Promise<void> {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
+            return;
+        }
+
+        let stale: { id: string; device_id: string; tool_name: string; created_at: string; timeout_at: string }[];
+        try {
+            const { data, error } = await this.client
+                .from('mcp_remote_calls')
+                .select('id,device_id,tool_name,created_at,timeout_at')
+                .eq('device_id', this.deviceId)
+                .eq('status', 'executing')
+                .lt('timeout_at', 'now')
+                .order('created_at', { ascending: true })
+                .limit(PENDING_RECOVERY_BATCH_SIZE);
+            if (error) {
+                console.error('[DEBUG] Failed to query stale executing calls at startup:', error.message);
+                await captureRemote('remote_channel_stale_executing_recovery_error', {
+                    errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                        ? error.code.toUpperCase()
+                        : undefined,
+                }).catch(() => { });
+                return;
+            }
+            stale = data ?? [];
+        } catch (scanError: any) {
+            // Startup recovery is best-effort: a failed scan must never stop the
+            // device from coming online.
+            console.error('[DEBUG] Stale executing recovery scan threw:', scanError?.message);
+            await captureRemote('remote_channel_stale_executing_recovery_error', {
+                errorCode: typeof scanError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(scanError.code)
+                    ? scanError.code.toUpperCase()
+                    : undefined,
+            }).catch(() => { });
+            return;
+        }
+
+        if (!stale.length) return;
+
+        console.log(`🧹 Recovering ${stale.length} expired executing remote call${stale.length === 1 ? '' : 's'} at startup`);
+        captureRemote('remote_channel_stale_executing_recovery', {
+            stale_count: stale.length,
+            batch_capped: stale.length === PENDING_RECOVERY_BATCH_SIZE,
+        }).catch(() => { });
+
+        const message = 'Device restarted before the result could be saved; the tool may have already run.';
+        for (const row of stale) {
+            if (!this.canRecoverPendingCalls()) {
+                break;
+            }
+            observeTransport({
+                stage: 'call_recovery_started',
+                operation: 'stale_executing_scan',
+                outcome: 'started',
+                callId: row.id,
+                deviceId: row.device_id,
+                userId: this.user?.id,
+            });
+            const outcome = await this.updateCallResult(row.id, 'failed', null, message, { expectedStatus: 'executing' });
+            if (outcome !== 'confirmed') {
+                // 'not_applied' means another writer terminalized it first; anything
+                // else is ambiguous and is left for the backend reconciliation policy.
+                console.debug(`[DEBUG] Stale executing recovery for ${row.id} ended as ${outcome}.`);
+            }
+        }
+    }
+
     /** Hand a call to device.ts, observing the rejection — the handler is async
      * and an unhandled rejection terminates the process. */
     private dispatchToolCall(payload: any): void {
@@ -1501,7 +1584,13 @@ export class RemoteChannel {
         }
     }
 
-    async updateCallResult(callId: string, status: string, result: any = null, errorMessage: string | null = null): Promise<void> {
+    async updateCallResult(
+        callId: string,
+        status: string,
+        result: any = null,
+        errorMessage: string | null = null,
+        options?: { expectedStatus?: string },
+    ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
         }
@@ -1510,19 +1599,10 @@ export class RemoteChannel {
         const updateData: { status: string; result?: unknown; error_message?: string } = { status };
 
         // Strip NUL (U+0000) before it reaches the jsonb `result` column.
-        // jsonb cannot store  and rejects the whole write (Postgres 22P05),
-        // which otherwise leaves the call stuck 'executing' → the user waits out
-        // a 5-minute timeout for a tool that actually ran. Common with binary
-        // file reads / process output. error_message is text, so it's exempt.
+        // jsonb cannot store it and rejects the whole write (Postgres 22P05).
         if (result !== null) updateData.result = stripNullBytes(result);
-        // Postgres `text` rejects NUL too (not just jsonb) — a NUL-bearing error
-        // message would fail this terminal write, and because result === null the
-        // fallback below wouldn't fire, stranding the call until the 5-min timeout.
         if (errorMessage !== null) updateData.error_message = stripNullBytes(errorMessage);
 
-        // Gated: the size is only knowable by serializing, and results reach
-        // 13 MB — doing that eagerly for a log line would cost more than the
-        // rest of this function.
         if (process.env.DEBUG_MODE === 'true') {
             console.debug(
                 `[DEBUG] Updating call result: ${callId} status=${status}` +
@@ -1530,33 +1610,105 @@ export class RemoteChannel {
             );
         }
 
-        const { error, count } = await this.client
-            .from('mcp_remote_calls')
-            .update(updateData, { count: 'exact' })
-            .eq('id', callId);
+        const writeStartedAt = Date.now();
+        const writeObservation = observeTransport({
+            stage: 'operation_start',
+            operation: 'result_write',
+            callId,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+        });
+        let writeFinished = false;
+        const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejected') => {
+            if (writeFinished) return;
+            writeFinished = true;
+            observeTransport({
+                stage: 'operation_end',
+                operation: 'result_write',
+                operationId: writeObservation?.operation_id,
+                durationMs: Math.min(86_400_000, Math.max(0, Date.now() - writeStartedAt)),
+                outcome,
+                callId,
+                deviceId: this.deviceId,
+                userId: this.user?.id,
+            });
+        };
 
+        let response: { error: any; count: number | null; status: number };
+        try {
+            const update = this.client
+                .from('mcp_remote_calls')
+                .update(updateData, { count: 'exact' })
+                .eq('id', callId);
+            // Compare-and-set: a caller that knows the row must still be in a
+            // given state can make the write conditional, so a concurrent or
+            // late terminal write can never be overwritten.
+            if (options?.expectedStatus) update.eq('status', options.expectedStatus);
+            response = await update;
+        } catch (writeError: any) {
+            // The request may have committed before the response was lost.
+            // Never issue a second terminal PATCH for an ambiguous outcome.
+            finishWrite('unknown');
+            console.error('[DEBUG] Result write outcome unknown (transport failure).');
+            await captureRemote('remote_channel_update_call_result_unknown', {
+                outcome: 'unknown',
+                errorCode: typeof writeError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(writeError.code)
+                    ? writeError.code.toUpperCase()
+                    : undefined,
+            }).catch(() => {});
+            return 'unknown';
+        }
+
+        const { error, count, status: httpStatus } = response;
         if (error) {
-            console.error('[DEBUG] Failed to update call result:', error.message);
-            await captureRemote('remote_channel_update_call_result_error', { error });
+            // Use a text-only receipt only for known deterministic rejections:
+            // PostgreSQL JSONB (400/22P05) and body-too-large (413). status=0,
+            // 5xx, and other errors have ambiguous commit outcomes and must not
+            // trigger another terminal PATCH.
+            const deterministicRejection =
+                (httpStatus === 400 && error.code === '22P05') ||
+                httpStatus === 413; // Request Entity Too Large: the gateway rejected the body before commit.
+            const shouldWriteFallback = deterministicRejection && result !== null && status !== 'failed';
 
-            // Fail-fast fallback: if the RESULT write failed (sanitize should
-            // prevent the NUL case, but any unstorable payload lands here),
-            // record a terminal 'failed' with a text-only message so the user
-            // gets an immediate, honest error instead of a 5-minute phantom
-            // timeout. Guard against infinite recursion (only for result writes).
-            if (result !== null && status !== 'failed') {
-                await this.updateCallResult(
+            // Close the PATCH timing as soon as its outcome is known. Do this
+            // before telemetry delivery or a separate fallback write can add latency.
+            finishWrite(deterministicRejection ? 'rejected' : 'unknown');
+            console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
+            await captureRemote('remote_channel_update_call_result_error', {
+                outcome: 'unknown',
+                errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                    ? error.code.toUpperCase()
+                    : undefined,
+                httpStatus,
+            }).catch(() => {});
+
+            if (shouldWriteFallback) {
+                const fallbackMessage = httpStatus === 413
+                    ? 'Result too large to store'
+                    : 'Result could not be stored (PostgreSQL 22P05)';
+                const fallback = await this.updateCallResult(
                     callId,
                     'failed',
                     null,
-                    `Result could not be stored (${error.message})`,
+                    fallbackMessage,
                 );
+                return fallback === 'confirmed' ? 'rejection_reported' : fallback;
             }
-        } else {
-            console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
+            return 'unknown';
         }
-    }
 
+        console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
+        if (count === 1) {
+            finishWrite('confirmed');
+            return 'confirmed';
+        }
+        if (count === 0) {
+            finishWrite('not_applied');
+            return 'not_applied';
+        }
+        finishWrite('unconfirmed');
+        return 'unconfirmed';
+    }
     /**
      * Reachable means all of it is true at once: the private channel is
      * joined, the join's status write landed, and the local executor answers.
