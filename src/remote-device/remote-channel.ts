@@ -35,6 +35,23 @@ export function stripNullBytes<T>(value: T): T {
     return value;
 }
 
+/**
+ * Classify a result write whose acknowledgement was lost, using the call row's
+ * own status. `null` (the row could not be read) is evidence of nothing, so it
+ * stays `unknown`. A row already in the intended status means the write
+ * committed; a row in the other terminal status means another writer got there
+ * first; a row still `executing`/`pending` means the write never landed.
+ */
+function classifyAmbiguousResultWrite(
+    intendedStatus: string,
+    rowStatus: string | null,
+): 'confirmed' | 'not_applied' | 'unknown' {
+    if (rowStatus === null) return 'unknown';
+    if (rowStatus === intendedStatus) return 'confirmed';
+    if (rowStatus === 'completed' || rowStatus === 'failed') return 'not_applied';
+    return 'unknown';
+}
+
 
 export interface AuthSession {
     access_token: string;
@@ -1634,45 +1651,94 @@ export class RemoteChannel {
             });
         };
 
+        // A write whose acknowledgement was lost is ambiguous: it may have
+        // committed or never landed. The row's own status settles which, and only
+        // a row still `executing` may be retried — the retry is a compare-and-set
+        // on that status, so it can never overwrite a terminal row another writer
+        // committed in between. At most one retry, so a dead transport cannot
+        // turn one result into an unbounded series of PATCHes.
         let response: { error: any; count: number | null; status: number };
-        try {
-            const update = this.client
-                .from('mcp_remote_calls')
-                .update(updateData, { count: 'exact' })
-                .eq('id', callId);
-            // Compare-and-set: a caller that knows the row must still be in a
-            // given state can make the write conditional, so a concurrent or
-            // late terminal write can never be overwritten.
-            if (options?.expectedStatus) update.eq('status', options.expectedStatus);
-            response = await update;
-        } catch (writeError: any) {
-            // The request may have committed before the response was lost.
-            // Never issue a second terminal PATCH for an ambiguous outcome.
-            finishWrite('unknown');
-            console.error('[DEBUG] Result write outcome unknown (transport failure).');
-            await captureRemote('remote_channel_update_call_result_unknown', {
-                outcome: 'unknown',
-                errorCode: typeof writeError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(writeError.code)
-                    ? writeError.code.toUpperCase()
-                    : undefined,
-            }).catch(() => {});
-            return 'unknown';
-        }
+        let attempt = 0;
+        for (;;) {
+            attempt++;
+            try {
+                response = await this.attemptCallResultWrite(
+                    callId,
+                    updateData,
+                    attempt === 1 ? options : { expectedStatus: 'executing' },
+                );
+            } catch (writeError: any) {
+                const rowStatus = await this.readCallStatus(callId);
+                if (attempt === 1 && rowStatus === 'executing') {
+                    console.debug(`[DEBUG] Result write for ${callId} did not land; retrying once.`);
+                    continue;
+                }
+                const classified = classifyAmbiguousResultWrite(status, rowStatus);
+                finishWrite(classified);
+                if (classified === 'unknown') {
+                    console.error('[DEBUG] Result write outcome unknown (transport failure).');
+                    await captureRemote('remote_channel_update_call_result_unknown', {
+                        outcome: 'unknown',
+                        errorCode: typeof writeError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(writeError.code)
+                            ? writeError.code.toUpperCase()
+                            : undefined,
+                    }).catch(() => {});
+                }
+                return classified;
+            }
 
-        const { error, count, status: httpStatus } = response;
-        if (error) {
+            const { error, count, status: httpStatus } = response;
+            if (!error) break;
+
             // Use a text-only receipt only for known deterministic rejections:
             // PostgreSQL JSONB (400/22P05) and body-too-large (413). status=0,
-            // 5xx, and other errors have ambiguous commit outcomes and must not
-            // trigger another terminal PATCH.
+            // 5xx, and other errors have ambiguous commit outcomes.
             const deterministicRejection =
                 (httpStatus === 400 && error.code === '22P05') ||
                 httpStatus === 413; // Request Entity Too Large: the gateway rejected the body before commit.
-            const shouldWriteFallback = deterministicRejection && result !== null && status !== 'failed';
+            if (deterministicRejection) {
+                const shouldWriteFallback = result !== null && status !== 'failed';
+                // Close the PATCH timing as soon as its outcome is known. Do this
+                // before telemetry delivery or a separate fallback write can add latency.
+                finishWrite('rejected');
+                console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
+                await captureRemote('remote_channel_update_call_result_error', {
+                    outcome: 'unknown',
+                    errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                        ? error.code.toUpperCase()
+                        : undefined,
+                    httpStatus,
+                }).catch(() => {});
 
-            // Close the PATCH timing as soon as its outcome is known. Do this
-            // before telemetry delivery or a separate fallback write can add latency.
-            finishWrite(deterministicRejection ? 'rejected' : 'unknown');
+                if (shouldWriteFallback) {
+                    const fallbackMessage = httpStatus === 413
+                        ? 'Result too large to store'
+                        : 'Result could not be stored (PostgreSQL 22P05)';
+                    const fallback = await this.updateCallResult(
+                        callId,
+                        'failed',
+                        null,
+                        fallbackMessage,
+                    );
+                    return fallback === 'confirmed' ? 'rejection_reported' : fallback;
+                }
+                return 'unknown';
+            }
+
+            // Ambiguous HTTP failure: read the row back before giving up. A row
+            // already terminal means the outcome is known after all; a row still
+            // `executing` means this write never landed and one retry is safe.
+            const rowStatus = await this.readCallStatus(callId);
+            const classified = classifyAmbiguousResultWrite(status, rowStatus);
+            if (classified !== 'unknown') {
+                finishWrite(classified);
+                return classified;
+            }
+            if (attempt === 1 && rowStatus === 'executing') {
+                console.debug(`[DEBUG] Result write for ${callId} is still ${rowStatus}; retrying once.`);
+                continue;
+            }
+            finishWrite('unknown');
             console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
             await captureRemote('remote_channel_update_call_result_error', {
                 outcome: 'unknown',
@@ -1681,22 +1747,10 @@ export class RemoteChannel {
                     : undefined,
                 httpStatus,
             }).catch(() => {});
-
-            if (shouldWriteFallback) {
-                const fallbackMessage = httpStatus === 413
-                    ? 'Result too large to store'
-                    : 'Result could not be stored (PostgreSQL 22P05)';
-                const fallback = await this.updateCallResult(
-                    callId,
-                    'failed',
-                    null,
-                    fallbackMessage,
-                );
-                return fallback === 'confirmed' ? 'rejection_reported' : fallback;
-            }
             return 'unknown';
         }
 
+        const { count } = response;
         console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
         if (count === 1) {
             finishWrite('confirmed');
@@ -1708,6 +1762,43 @@ export class RemoteChannel {
         }
         finishWrite('unconfirmed');
         return 'unconfirmed';
+    }
+
+    /**
+     * One result PATCH. A caller that knows the row must still be in a given
+     * state makes the write a compare-and-set, so a concurrent or late terminal
+     * write can never be overwritten.
+     */
+    private async attemptCallResultWrite(
+        callId: string,
+        updateData: { status: string; result?: unknown; error_message?: string },
+        options?: { expectedStatus?: string },
+    ): Promise<{ error: any; count: number | null; status: number }> {
+        const update = this.client!
+            .from('mcp_remote_calls')
+            .update(updateData, { count: 'exact' })
+            .eq('id', callId);
+        if (options?.expectedStatus) update.eq('status', options.expectedStatus);
+        return update;
+    }
+
+    /**
+     * The call row's current status, or null when it cannot be read. Read-only:
+     * after an ambiguous write it is the only way to tell a lost acknowledgement
+     * (the write committed) from one that never landed.
+     */
+    private async readCallStatus(callId: string): Promise<string | null> {
+        try {
+            const { data, error } = await this.client!
+                .from('mcp_remote_calls')
+                .select('status')
+                .eq('id', callId);
+            if (error) return null;
+            const row = Array.isArray(data) ? data[0] as { status?: unknown } | undefined : undefined;
+            return row && typeof row.status === 'string' ? row.status : null;
+        } catch {
+            return null;
+        }
     }
     /**
      * Reachable means all of it is true at once: the private channel is
