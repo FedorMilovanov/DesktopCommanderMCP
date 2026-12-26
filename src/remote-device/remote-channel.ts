@@ -1714,11 +1714,18 @@ export class RemoteChannel {
                     const fallbackMessage = httpStatus === 413
                         ? 'Result too large to store'
                         : 'Result could not be stored (PostgreSQL 22P05)';
+                    // The fallback is a compare-and-set like every other
+                    // terminal write: the row only reaches it from a gateway
+                    // rejection that committed nothing, so it must still be
+                    // `executing` (or in the caller's expected state) — and if
+                    // another writer terminalized it in the meantime, this
+                    // write must match nothing instead of overwriting them.
                     const fallback = await this.updateCallResult(
                         callId,
                         'failed',
                         null,
                         fallbackMessage,
+                        { expectedStatus: options?.expectedStatus ?? 'executing' },
                     );
                     return fallback === 'confirmed' ? 'rejection_reported' : fallback;
                 }
@@ -1755,6 +1762,21 @@ export class RemoteChannel {
         if (count === 1) {
             finishWrite('confirmed');
             return 'confirmed';
+        }
+        if (count === 0 || count === null) {
+            // A zero or missing count is not proof of what landed. A retry that
+            // matched nothing can mean the earlier attempt committed after all
+            // (the read-back that saw `executing` raced its commit), and a
+            // committed write can arrive without a count header. The row's own
+            // status settles both: intended status means confirmed, the other
+            // terminal status means another writer won. Anything else keeps
+            // the previous outcome for this count.
+            const rowStatus = await this.readCallStatus(callId);
+            const classified = classifyAmbiguousResultWrite(status, rowStatus);
+            if (classified !== 'unknown') {
+                finishWrite(classified);
+                return classified;
+            }
         }
         if (count === 0) {
             finishWrite('not_applied');
