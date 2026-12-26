@@ -1139,12 +1139,12 @@ export class RemoteChannel {
      * The follow-up onDoorbell() call performs the existing conditional claim,
      * which makes this safe against a doorbell arriving at the same time.
      */
-    private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
+    private async recoverPendingCalls(reason = 'after reconnect', signal?: AbortSignal): Promise<void> {
         if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
             return;
         }
 
-        const { data: pending, error } = await this.client
+        let query = this.client
             .from('mcp_remote_calls')
             .select('id,device_id')
             .eq('device_id', this.deviceId)
@@ -1152,6 +1152,11 @@ export class RemoteChannel {
             .gt('timeout_at', 'now')
             .order('created_at', { ascending: true })
             .limit(PENDING_RECOVERY_BATCH_SIZE);
+        // Cancels the HTTP request itself when the sweep deadline passes.
+        if (signal) query = query.abortSignal(signal);
+        const { data: pending, error } = await query;
+        // A response that arrives after the deadline must not claim or dispatch anything.
+        if (signal?.aborted) return;
 
         if (error) {
             console.error('[DEBUG] Failed to query pending calls after reconnect:', error.message);
@@ -1170,7 +1175,7 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.canRecoverPendingCalls()) {
+            if (!this.canRecoverPendingCalls() || signal?.aborted) {
                 break;
             }
             observeTransport({
@@ -1732,27 +1737,26 @@ export class RemoteChannel {
         }
     }
 
-    /** One scan at a time; skipped unless the channel is joined and ready. */
+    /**
+     * One scan at a time; skipped unless the channel is joined and ready.
+     *
+     * The slot is held until the scan settles, not released early at the
+     * deadline. At the deadline the scan's request is aborted, so a stalled
+     * query cannot pile up one hung operation per tick, and a late response
+     * cannot claim or dispatch after the deadline.
+     */
     private async sweepPendingCalls(): Promise<void> {
         if (this.pendingSweepInFlight || !this.channelReady || !this.canRecoverPendingCalls()) return;
         this.pendingSweepInFlight = true;
-        let deadline: NodeJS.Timeout | null = null;
+        const controller = new AbortController();
+        const deadline = setTimeout(() => {
+            console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; aborting the scan`);
+            controller.abort();
+        }, this.pendingSweepDeadlineMs);
         try {
-            // Promise.race attaches handlers to both sides, so a late rejection
-            // of the abandoned scan is handled and cannot surface unhandled.
-            await Promise.race([
-                this.recoverPendingCalls('after periodic sweep'),
-                new Promise<void>((resolve) => {
-                    deadline = setTimeout(() => {
-                        console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; releasing the sweep slot`);
-                        resolve();
-                    }, this.pendingSweepDeadlineMs);
-                    // Not unref'd: the timer is cleared in finally, and an unref'd
-                    // deadline let a hung scan end the process silently.
-                }),
-            ]);
+            await this.recoverPendingCalls('after periodic sweep', controller.signal);
         } finally {
-            if (deadline) clearTimeout(deadline);
+            clearTimeout(deadline);
             this.pendingSweepInFlight = false;
         }
     }

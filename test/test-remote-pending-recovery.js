@@ -101,6 +101,9 @@ function makeClient(rows) {
       order() {
         return builder;
       },
+      abortSignal() {
+        return builder;
+      },
       limit(value) {
         limitValue = value;
         return builder;
@@ -329,24 +332,108 @@ async function runTests() {
     assert.equal(rc.pendingSweepInterval, null, 'stopHeartbeat must clear the sweep timer');
   }
 
-  // A hung scan must release the slot so later sweeps still run.
-  {
-    const rows = [baseRow('after-hang')];
-    const { rc, delivered } = makeRemoteChannel(rows);
-    const hangChain = new Proxy({}, {
-      get: (_t, prop) => (prop === 'then' ? () => {} : () => hangChain),
+  // Controllable query: records the abort signal, resolves only when the test says so.
+  function controllableClient(rows, { honorAbort }) {
+    const state = { started: 0, signals: [], res: null, rej: null };
+    const chain = new Proxy({}, {
+      get: (_t, prop) => {
+        if (prop === 'then') return (res, rej) => { state.res = res; state.rej = rej; };
+        if (prop === 'abortSignal') return (signal) => {
+          state.signals.push(signal);
+          if (honorAbort) {
+            signal.addEventListener('abort', () => state.res && state.res({ data: null, error: { message: 'aborted' } }));
+          }
+          return chain;
+        };
+        return () => chain;
+      },
     });
-    rc.client = { from: () => hangChain };
+    return { client: { from: () => { state.started++; return chain; } }, state };
+  }
+
+  // 1) Deadline cancels the request: the signal is aborted and the slot is released after it settles.
+  {
+    const rows = [baseRow('after-abort')];
+    const { rc, delivered } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: true });
+    rc.client = client;
     rc.pendingSweepDeadlineMs = 30;
     const started = Date.now();
     await rc.sweepPendingCalls();
     assert(Date.now() - started < 2000, 'sweep must return at its deadline');
-    assert.equal(rc.pendingSweepInFlight, false, 'the slot must be released after a hung scan');
+    assert.equal(state.signals.length, 1, 'the scan must pass its abort signal to the request');
+    assert.equal(state.signals[0].aborted, true, 'the deadline must abort the request');
+    assert.equal(rc.pendingSweepInFlight, false, 'the slot is released once the aborted scan settles');
+    assert.equal(delivered.length, 0, 'an aborted scan must not claim or dispatch');
 
     rc.client = makeClient(rows);
     await rc.sweepPendingCalls();
-    assert.deepEqual(delivered.map((payload) => payload.new.id), ['after-hang'],
-      'a sweep after a hung scan must still recover pending calls');
+    assert.deepEqual(delivered.map((payload) => payload.new.id), ['after-abort'],
+      'a sweep after an aborted scan must still recover pending calls');
+  }
+
+  // 2) A request that ignores the abort must not accumulate: one scan at a time, ever.
+  {
+    const rows = [baseRow('no-pileup')];
+    const { rc } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    const first = rc.sweepPendingCalls();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    for (let tick = 0; tick < 3; tick++) {
+      await rc.sweepPendingCalls();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(state.started, 1, 'stalled scans must not pile up: exactly one request in flight');
+    // Release the stalled request so the test can finish.
+    state.res({ data: [], error: null });
+    await first;
+    assert.equal(rc.pendingSweepInFlight, false);
+  }
+
+  // 3) A late response after the deadline must not claim or dispatch.
+  {
+    const rows = [baseRow('late-response')];
+    const { rc, delivered } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    const sweep = rc.sweepPendingCalls();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(state.signals[0].aborted, true, 'precondition: the deadline has passed');
+    state.res({ data: [{ id: 'late-response', device_id: DEVICE_ID }], error: null });
+    await sweep;
+    assert.equal(delivered.length, 0, 'a response arriving after the deadline must not dispatch');
+    assert.equal(rows[0].status, 'pending', 'and must not claim the row');
+  }
+
+  // 4) Abort mid-loop: once the deadline passes, no further claim may start.
+  {
+    const rows = [baseRow('first-claim'), baseRow('second-claim')];
+    const { rc } = makeRemoteChannel(rows);
+    const { client } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    // Select returns both rows immediately; the first claim outlives the deadline.
+    client.from = () => {
+      const chain = new Proxy({}, {
+        get: (_t, prop) => {
+          if (prop === 'then') return (res) => res({ data: [{ id: 'first-claim', device_id: DEVICE_ID }, { id: 'second-claim', device_id: DEVICE_ID }], error: null });
+          if (prop === 'abortSignal') return () => chain;
+          return () => chain;
+        },
+      });
+      return chain;
+    };
+    const claimed = [];
+    rc.onDoorbell = async (payload) => {
+      claimed.push(payload.call_id);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    await rc.sweepPendingCalls();
+    assert.deepEqual(claimed, ['first-claim'],
+      'after the deadline the scan must not start the next claim');
   }
 
   // A sweep racing a doorbell for the same row must deliver it once.
