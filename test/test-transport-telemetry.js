@@ -172,21 +172,32 @@ try {
 
     const writes = [];
     const writePayloads = [];
-    channel.client = { from: () => ({ update: (payload, options) => ({ eq: async (_, id) => {
-        assert.equal(options?.count, 'exact');
-        writes.push([id, payload.status]);
-        writePayloads.push({ id, payload: { ...payload } });
-        if (id === 'write-error') return { error: { code: 'private code text', message: 'private error text' }, count: null, status: 400 };
-        if (id === 'fallback' && payload.status === 'completed') {
-            return { error: { code: '22P05', message: 'invalid JSONB input' }, count: null, status: 400 };
-        }
-        if (id === 'too-large' && payload.status === 'completed') {
-            return { error: { message: 'private oversized payload details' }, count: null, status: 413 };
-        }
-        if (id === 'missing') return { error: null, count: 0, status: 204 };
-        if (id === 'unconfirmed') return { error: null, count: null, status: 204 };
-        return { error: null, count: 1, status: 204 };
-    } }) }) };
+    channel.client = { from: () => ({
+        select: () => ({ eq: async () => ({ data: [], error: null }) }),
+        update: (payload, options) => {
+            const filters = {};
+            const builder = {
+                eq(key, value) { filters[key] = value; return builder; },
+                then(resolve, reject) {
+                    const id = filters.id;
+                    assert.equal(options?.count, 'exact');
+                    writes.push([id, payload.status]);
+                    writePayloads.push({ id, payload: { ...payload }, filters: { ...filters } });
+                    let result;
+                    if (id === 'write-error') result = { error: { code: 'private code text', message: 'private error text' }, count: null, status: 400 };
+                    else if (id === 'fallback' && payload.status === 'completed') {
+                        result = { error: { code: '22P05', message: 'invalid JSONB input' }, count: null, status: 400 };
+                    } else if (id === 'too-large' && payload.status === 'completed') {
+                        result = { error: { message: 'private oversized payload details' }, count: null, status: 413 };
+                    } else if (id === 'missing') result = { error: null, count: 0, status: 204 };
+                    else if (id === 'unconfirmed') result = { error: null, count: null, status: 204 };
+                    else result = { error: null, count: 1, status: 204 };
+                    return Promise.resolve(result).then(resolve, reject);
+                },
+            };
+            return builder;
+        },
+    }) };
     rolloutManager.update({ DEVICE_MQTT_V2_TRANSPORT_ENABLED: false });
     const device = new MCPDevice();
     device.deviceId = channel.deviceId;
@@ -251,6 +262,10 @@ try {
     const tooLargeFailedWrite = writePayloads.find(write => write.id === 'too-large' && write.payload.status === 'failed');
     assert.equal('result' in tooLargeFailedWrite.payload, false, 'the 413 fallback must not resend the rejected result');
     assert.equal(tooLargeFailedWrite.payload.error_message, 'Result too large to store');
+    assert.equal(fallbackFailedWrite.filters.status, 'executing',
+        'the 22P05 fallback must be conditional on the row still executing');
+    assert.equal(tooLargeFailedWrite.filters.status, 'executing',
+        'the 413 fallback must be conditional on the row still executing');
     assert.deepEqual(writes, [
         ['broadcast', 'completed'],
         ['tool-error', 'completed'],
