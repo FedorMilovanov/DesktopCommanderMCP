@@ -1525,6 +1525,13 @@ export class RemoteChannel {
         if (!this.client) {
             throw new Error('Client not initialized');
         }
+        // A delayed retry re-enters here in the RC stack. Fence that boundary too:
+        // a stale owner must not PATCH a shared call row after losing its profile.
+        if (this.ownershipGuard && !(await this.ownsInstance())) {
+            throw Object.assign(new Error('Remote device profile ownership lost; result write skipped'), {
+                code: 'REMOTE_DEVICE_OWNERSHIP_LOST',
+            });
+        }
         // The DB terminal-status trigger stamps completed_at using PostgreSQL
         // time. Do not send a device-generated timestamp.
         const updateData: { status: string; result?: unknown; error_message?: string } = { status };

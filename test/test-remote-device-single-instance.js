@@ -215,6 +215,16 @@ async function runTests() {
     assert.equal(dispatches, 0);
   }));
 
+  results.push(await test('RemoteChannel fences result writes and retry re-entry when ownership is false', async () => {
+    const channel = new RemoteChannel();
+    let accesses = 0;
+    channel.client = { from() { accesses++; throw new Error('unexpected database access'); } };
+    channel.setOwnershipGuard(async () => false);
+    await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    assert.equal(accesses, 0);
+  }));
+
   results.push(await test('SIGNED_OUT remains re-entrant safe while ownership lookup is pending', async () => {
     const channel = new RemoteChannel();
     let checks = 0;
