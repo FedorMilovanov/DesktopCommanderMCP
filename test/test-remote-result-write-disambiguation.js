@@ -353,6 +353,78 @@ async function runTests() {
     assert.deepEqual(rows[0].result, { from: 'backend' });
   }
 
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  {
+    // A network partition longer than the immediate retry window: both attempts
+    // fail, the outcome is `unknown`, and the row stays `executing`. One
+    // delayed compare-and-set retry then rescues the already-computed result
+    // once the transport is back, instead of leaving the caller to time out.
+    const rows = [completedRow('delayed-retry-rescues')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt <= 2) throw new TypeError('fetch failed');
+        assert.equal(filters.status, 'executing', 'the delayed retry must be a compare-and-set');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-rescues', 'completed', { ok: true }), 'unknown');
+    assert.equal(rows[0].status, 'executing', 'the result is not saved yet when the caller is answered');
+    await sleep(250);
+    assert.equal(rows[0].status, 'completed', 'the delayed retry must land the result');
+    assert.deepEqual(rows[0].result, { ok: true });
+    const updates = client.calls.filter((call) => call.mode === 'update');
+    assert.equal(updates.length, 3, 'initial attempt, immediate retry, one delayed retry');
+    assert.deepEqual(updates[2].payload.result, { ok: true }, 'the delayed retry carries the same result');
+  }
+
+  {
+    // A permanently dead transport: the delayed retry also fails and must not
+    // reschedule itself — the series stays bounded at four PATCHes.
+    const rows = [completedRow('delayed-retry-bounded')];
+    const client = makeClient({
+      rows,
+      onUpdate: () => { throw new TypeError('fetch failed'); },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-bounded', 'completed', { ok: true }), 'unknown');
+    await sleep(250);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 4,
+      'initial + immediate retry + one delayed attempt with its own immediate retry');
+    await sleep(200);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 4,
+      'the delayed retry must never reschedule itself');
+    assert.equal(rows[0].status, 'executing');
+  }
+
+  {
+    // Shutdown between scheduling and firing: the delayed retry must not write.
+    // The process is going away; the backend reconciliation owns the row.
+    const rows = [completedRow('delayed-retry-shutdown')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt <= 2) throw new TypeError('fetch failed');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-shutdown', 'completed', { ok: true }), 'unknown');
+    rc.shuttingDown = true;
+    await sleep(250);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 2,
+      'no write may fire after shutdown');
+    assert.equal(rows[0].status, 'executing');
+  }
+
   console.log('✅ Remote result-write disambiguation tests passed');
 }
 
