@@ -126,6 +126,9 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+/** Periodic scan for pending calls whose doorbell was missed while joined. The
+ * atomic pending->executing claim makes an overlapping scan harmless. */
+export const PENDING_SWEEP_INTERVAL_MS = 15 * 1000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -305,6 +308,8 @@ export class RemoteChannel {
     private heartbeatListenerRegistered = false;
     /** Our own fixed-cadence auth refresh timer — see TOKEN_REFRESH_INTERVAL_MS. */
     private tokenRefreshInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInFlight = false;
 
     private _user: User | null = null;
     get user(): User | null { return this._user; }
@@ -1657,6 +1662,7 @@ export class RemoteChannel {
             this.updateHeartbeat().catch(() => { /* logged inside */ });
         }, HEARTBEAT_INTERVAL_MS);
         this.startTokenRefresh();
+        this.startPendingSweep();
         console.debug(`[DEBUG] Heartbeat started - connectionCheck: 10s, last_seen: ${HEARTBEAT_INTERVAL_MS}ms, tokenRefresh: ${TOKEN_REFRESH_INTERVAL_MS}ms`);
     }
 
@@ -1700,6 +1706,38 @@ export class RemoteChannel {
             this.connectionCheckInterval = null;
         }
         this.stopTokenRefresh();
+        this.stopPendingSweep();
+    }
+
+    /**
+     * Missed doorbells are otherwise recovered only when the channel next
+     * becomes ready. Scan periodically while joined so a call stranded during a
+     * short socket gap is claimed without waiting for another reconnect.
+     */
+    private startPendingSweep(): void {
+        if (this.pendingSweepInterval) return;
+        this.pendingSweepInterval = setInterval(() => {
+            this.sweepPendingCalls().catch(() => { /* logged inside */ });
+        }, PENDING_SWEEP_INTERVAL_MS);
+        this.pendingSweepInterval.unref?.();
+    }
+
+    private stopPendingSweep(): void {
+        if (this.pendingSweepInterval) {
+            clearInterval(this.pendingSweepInterval);
+            this.pendingSweepInterval = null;
+        }
+    }
+
+    /** One scan at a time; skipped unless the channel is joined and ready. */
+    private async sweepPendingCalls(): Promise<void> {
+        if (this.pendingSweepInFlight || !this.channelReady || !this.canRecoverPendingCalls()) return;
+        this.pendingSweepInFlight = true;
+        try {
+            await this.recoverPendingCalls('after periodic sweep');
+        } finally {
+            this.pendingSweepInFlight = false;
+        }
     }
 
     /** @returns whether the row actually took the write. */
