@@ -143,11 +143,14 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
-// One delayed result-write retry after an ambiguous outcome: a network
+// Delayed result-write retries after an ambiguous outcome: a network
 // partition can outlast the immediate retry, and the completed tool's result
-// is already computed — one compare-and-set rewrite 30 s later rescues it
-// instead of leaving the caller to wait out the call timeout.
+// is already computed — compare-and-set rewrites 30 s and then ~4 min later
+// rescue it instead of leaving the caller to wait out the call timeout.
+// Bounded to these two steps; a reconnect never re-drives this device's own
+// `executing` rows, so if both steps fail the backend sweep owns the row.
 const RESULT_WRITE_RETRY_DELAY_MS = 30_000;
+const RESULT_WRITE_RETRY_SECOND_DELAY_MS = 240_000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -264,8 +267,8 @@ export class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost = false;
     private handlingSignedOut = false;
-    /** Delay before the single delayed result-write retry; tests shorten it. */
-    private resultWriteRetryDelayMs = RESULT_WRITE_RETRY_DELAY_MS;
+    /** Delays before the bounded delayed result-write retries; tests shorten them. */
+    private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS];
     /** Call ids with a delayed result-write retry already scheduled. */
     private pendingResultRetries = new Set<string>();
     private mqttReceiver: MqttTransport | null = null;
@@ -1615,7 +1618,7 @@ export class RemoteChannel {
         status: string,
         result: any = null,
         errorMessage: string | null = null,
-        options?: { expectedStatus?: string; delayedRetry?: boolean },
+        options?: { expectedStatus?: string; delayedRetry?: number },
     ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
@@ -1836,29 +1839,32 @@ export class RemoteChannel {
     }
 
     /**
-     * Schedule the single delayed result-write retry for an ambiguous outcome
-     * (`unknown`/`unconfirmed`): the immediate attempt and its one retry both
-     * failed, most likely because the transport is down, and the computed
-     * result would otherwise be lost when the backend sweep terminalizes the
-     * still-`executing` row. The delayed rewrite is a compare-and-set on the
-     * expected status (default `executing`), so it can never overwrite a
-     * terminal row, and it carries the identical payload, so it is idempotent
-     * even if an earlier attempt had in fact committed. Bounded: at most one
-     * delayed retry per call, never rescheduled by the delayed call itself,
-     * dropped silently if the channel is shutting down, signed out, or on a
-     * new auth generation by the time it fires — the backend reconciliation
-     * owns the row from there. Deterministic rejections never schedule: the
-     * payload, not the transport, is the problem. The timer is unref'd so a
-     * pending retry never keeps a dying process alive.
+     * Schedule the next bounded delayed result-write retry for an ambiguous
+     * outcome (`unknown`/`unconfirmed`): the immediate attempt and its one
+     * retry both failed, most likely because the transport is down, and the
+     * computed result would otherwise be lost when the backend sweep
+     * terminalizes the still-`executing` row. Each delayed rewrite is a
+     * compare-and-set on the expected status (default `executing`), so it can
+     * never overwrite a terminal row, and it carries the identical payload,
+     * so it is idempotent even if an earlier attempt had in fact committed.
+     * Bounded by the step list (`resultWriteRetryDelaysMs`): `delayedRetry`
+     * counts the delayed attempts already fired, and the series stops at the
+     * end of the list — a dead transport produces at most six PATCHes total.
+     * A step is dropped silently if the channel is shutting down, signed out,
+     * or on a new auth generation by the time it fires — the backend
+     * reconciliation owns the row from there. Deterministic rejections never
+     * schedule: the payload, not the transport, is the problem. The timer is
+     * unref'd so a pending retry never keeps a dying process alive.
      */
     private scheduleDelayedResultRetry(
         callId: string,
         status: string,
         result: unknown,
         errorMessage: string | null,
-        options?: { expectedStatus?: string; delayedRetry?: boolean },
+        options?: { expectedStatus?: string; delayedRetry?: number },
     ): void {
-        if (options?.delayedRetry) return;
+        const step = options?.delayedRetry ?? 0;
+        if (step >= this.resultWriteRetryDelaysMs.length) return;
         if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
         if (this.pendingResultRetries.has(callId)) return;
         this.pendingResultRetries.add(callId);
@@ -1869,9 +1875,9 @@ export class RemoteChannel {
             if (generation !== this.authGeneration) return;
             void this.updateCallResult(callId, status, result, errorMessage, {
                 expectedStatus: options?.expectedStatus ?? 'executing',
-                delayedRetry: true,
+                delayedRetry: step + 1,
             }).catch(() => {});
-        }, this.resultWriteRetryDelayMs);
+        }, this.resultWriteRetryDelaysMs[step]);
         timer.unref?.();
     }
 
