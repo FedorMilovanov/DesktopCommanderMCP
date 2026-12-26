@@ -44,4 +44,7 @@ jobs:
       - name: Targeted remote transport regressions
         run: |
           npm run test:transport:telemetry
+          node test/test-transport-tool-call-telemetry.js
           node test/test-remote-transport.js
+          node test/test-remote-stale-executing-recovery.js
+          node test/test-remote-result-write-disambiguation.js

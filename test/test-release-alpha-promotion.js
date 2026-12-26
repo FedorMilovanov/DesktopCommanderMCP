@@ -155,7 +155,7 @@ test('synchronizing alpha without a stable bump leaves root stable manifest unch
 });
 
 test('GitHub tests stable tags and new cuts by default before building the MCPB', () => {
-    const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+    const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8').replace(/\r\n/g, '\n');
     assert.match(workflow, /skip_tests:\s*\n\s+description:.*\n\s+required: false\s*\n\s+type: boolean\s*\n\s+default: false/);
     const gate = "if: (steps.mode.outputs.mode == 'cut' || steps.mode.outputs.rehearsal == 'false') && !inputs.skip_tests";
     assert.ok(workflow.includes(gate));

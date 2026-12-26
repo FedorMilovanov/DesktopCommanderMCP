@@ -130,7 +130,11 @@ async function runTests() {
     await test('the user name is masked', () => {
         const user = os.userInfo().username;
         if (user.length < 3) return skip('the user name is under 3 characters, which redact() leaves alone');
-        assertGone(redact(`owner ${user} here`), user, 'the user name');
+        // Exact form, not assertGone: when the account name literally is
+        // "user", the placeholder "<user>" itself contains that substring, so
+        // an absence check can never pass even though masking worked. The
+        // exact output proves the mask in every environment.
+        assert.equal(redact(`owner ${user} here`), 'owner <user> here');
     });
 
     await test('the host name is masked', () => {

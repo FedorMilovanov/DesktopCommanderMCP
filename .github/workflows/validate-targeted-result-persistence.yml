@@ -45,3 +45,9 @@ jobs:
         run: node test/test-transport-telemetry.js
       - name: Remote transport regressions
         run: node test/test-remote-transport.js
+      - name: Stale executing recovery regressions
+        run: node test/test-remote-stale-executing-recovery.js
+      - name: Result-write disambiguation regressions
+        run: node test/test-remote-result-write-disambiguation.js
+      - name: Tool call telemetry regressions
+        run: node test/test-transport-tool-call-telemetry.js
