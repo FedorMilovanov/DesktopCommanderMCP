@@ -13,10 +13,17 @@ import { runIfMain } from './helpers/run-if-main.js';
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export default async function runTests() {
-  // A fast repro (well under a second), named by its path from the repository root
+  // This repro measures the default libuv pool before an in-process override.
+  // Preserve the parent environment while removing inherited pool configuration.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'UV_THREADPOOL_SIZE') delete env[key];
+  }
+  // A repro named by its path from the repository root
   const script = path.join('test', 'repro', 'test-env-threadpool-timing.js');
   const result = spawnSync(process.execPath, [path.join('test', 'repro', 'run-repro.js'), script], {
     cwd: PROJECT_ROOT,
+    env,
     encoding: 'utf8',
     timeout: 120_000,
   });
