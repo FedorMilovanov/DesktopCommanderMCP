@@ -18,11 +18,14 @@ import { startTerminalTimestamps } from '../utils/terminal-timestamps.js';
 import { VERSION } from '../version.js';
 import { rolloutManager } from './rollouts.js';
 import { DEFAULT_REMOTE_SERVER_URL, type RemoteAuthContext, getRemoteDeviceConfigPath, savedSessionMatchesContext, validateRemoteAuthContext, validateRemoteServerUrl } from './remote-utils.js';
+import { acquireDeviceInstance, type DeviceInstanceLease } from './device-instance.js';
 
 export { getRemoteDeviceConfigPath };
 
 export interface MCPDeviceOptions {
     persistSession?: boolean;
+    /** Optional command-entry notification after a lost lifetime lease has been shut down. */
+    onOwnershipLost?: () => void;
 }
 
 /**
@@ -214,8 +217,14 @@ export class MCPDevice {
     private loggedOutLocally = false;
     /** Call ids already handled by THIS process (insertion-ordered, bounded). */
     private seenCallIds: Set<string> = new Set();
+    private instanceLease?: DeviceInstanceLease;
+    private instanceDenied = false;
+    private instanceLost = false;
+    private onOwnershipLost?: () => void;
+    private startPromise?: Promise<boolean>;
 
     constructor(options: MCPDeviceOptions = {}) {
+        this.onOwnershipLost = options.onOwnershipLost;
         this.baseServerUrl = validateRemoteServerUrl(process.env.MCP_SERVER_URL || DEFAULT_REMOTE_SERVER_URL).origin;
         this.deviceId = undefined;
         this.isShuttingDown = false;
@@ -295,20 +304,39 @@ export class MCPDevice {
         });
     }
 
-    async start() {
+    async start(): Promise<boolean> {
+        if (this.startPromise) return this.startPromise;
+        this.startPromise = this.startInner();
+        return this.startPromise;
+    }
+
+    private async startInner(): Promise<boolean> {
         try {
             console.log('🚀 Starting MCP Device...');
             if (process.env.DEBUG_MODE === 'true') {
                 console.log(`  - 🐞 DEBUG_MODE`);
             }
 
+            const acquisition = await acquireDeviceInstance(this.configPath, {
+                onLost: () => { void this.handleInstanceLoss(); },
+            });
+            if (acquisition.status === 'busy') {
+                this.instanceDenied = true;
+                console.error(`❌ Another Desktop Commander remote instance owns this profile${acquisition.ownerPid ? ` (PID ${acquisition.ownerPid})` : ''}; not starting a second local MCP or changing shared device status.`);
+                return false;
+            }
+            this.instanceLease = acquisition.lease;
+            this.remoteChannel.setOwnershipGuard?.(() => this.hasInstanceOwnership());
 
-            // Initialize desktop integration
+            // Initialize desktop integration only after ownership is exclusive.
+            if (!(await this.hasInstanceOwnership())) return false;
             await this.desktop.initialize();
+            if (!(await this.hasInstanceOwnership())) return false;
             this.desktop.onDisconnect((reason) => void this.handleLocalMcpLoss(reason));
 
             console.log(`⏳ Connecting to Remote MCP ${this.baseServerUrl}`);
             const { supabaseUrl, anonKey } = await this.fetchSupabaseConfig();
+            if (!(await this.hasInstanceOwnership())) return false;
             console.log(`   - 🔌 Connected to Remote MCP`);
 
             // Initialize Remote Channel
@@ -379,6 +407,7 @@ export class MCPDevice {
 
 
             // Force save the current session immediately to ensure it's persisted
+            if (!(await this.hasInstanceOwnership())) return false;
             await this.savePersistedConfig();
 
             // Which rollouts are on for this user, known before it registers:
@@ -401,6 +430,7 @@ export class MCPDevice {
             // retrying and announces "✅ Channel subscribed" when it gets
             // through, so quitting here would remove the only way back.
             let reachable = true;
+            if (!(await this.hasInstanceOwnership())) return false;
             try {
                 await this.remoteChannel.registerDevice(
                     {}, // RemoteChannel builds capabilities from device state. initialize() already checked tools/list.
@@ -420,6 +450,7 @@ export class MCPDevice {
                 console.error(`   - ❌ Realtime channel is not open: ${error.message}`);
                 await captureRemote('remote_device_registered_unreachable', { error });
             }
+            if (!(await this.hasInstanceOwnership())) return false;
 
             console.log(reachable
                 ? '✅ Device ready:'
@@ -451,9 +482,11 @@ export class MCPDevice {
             }
 
             // Keep process alive
+            if (!(await this.hasInstanceOwnership())) return false;
             this.remoteChannel.startHeartbeat(this.deviceId!);
 
         } catch (error: any) {
+            if (!this.instanceLease) this.instanceDenied = true;
             console.error(' - ❌ Device startup failed:', error.message);
             if (error.stack && process.env.DEBUG_MODE === 'true') {
                 console.error('Stack trace:', error.stack);
@@ -461,10 +494,26 @@ export class MCPDevice {
             await captureRemote('remote_device_startup_failed', { error });
             await this.shutdown();
             exitProcess(1);
+            return false;
         }
+        return true;
     }
 
+    private async hasInstanceOwnership(): Promise<boolean> {
+        if (this.instanceDenied || this.instanceLost) return false;
+        if (!this.instanceLease) return true; // Direct method callers/tests without start retain their prior behavior.
+        if (await this.instanceLease.isOwner()) return true;
+        await this.handleInstanceLoss();
+        return false;
+    }
 
+    private async handleInstanceLoss(): Promise<void> {
+        if (this.instanceLost || this.instanceDenied) return;
+        this.instanceLost = true;
+        console.error('❌ Remote device profile ownership was lost; stopping this instance without changing the shared device status.');
+        await this.shutdown(false);
+        this.onOwnershipLost?.();
+    }
 
     private async findPersistedDeviceWithRetry(deviceId: string) {
         let lastError: any;
@@ -675,6 +724,7 @@ export class MCPDevice {
      * connected" until someone restarted the process by hand.
      */
     private async handleLocalMcpLoss(reason: string) {
+        if (!(await this.hasInstanceOwnership())) return;
         // Through the predicate and its queue, not a direct write: the probe
         // already reads false by the time this runs, and a direct write can be
         // overtaken by an 'online' still sitting in the queue — which would put
@@ -689,7 +739,7 @@ export class MCPDevice {
         // will ever arrive to trigger it. One failed attempt used to mean the
         // device stayed dead until a human restarted the connector.
         let reported = false;
-        while (!this.isShuttingDown) {
+        while (!this.isShuttingDown && await this.hasInstanceOwnership()) {
             try {
                 // ensureReady() only reports success once the child has served a
                 // request, so reaching here is proof of execution, not just of a
@@ -731,6 +781,7 @@ export class MCPDevice {
 
     async handleNewToolCall(payload: any) {
         if (payload.claimed !== true) return;
+        if (!(await this.hasInstanceOwnership())) return;
         const toolCall = payload.new;
         // Expect toolCall to include a device_id field used to route calls to this device instance.
         const { id: call_id, tool_name, tool_args, device_id, metadata = {} } = toolCall;
@@ -815,7 +866,7 @@ export class MCPDevice {
         }
     }
 
-    async shutdown() {
+    async shutdown(markOffline = true) {
         if (this.isShuttingDown) {
             console.debug('[DEBUG] Shutdown already in progress, returning');
             return;
@@ -838,10 +889,14 @@ export class MCPDevice {
             console.debug('[DEBUG] Calling channel.unsubscribe()');
             await this.remoteChannel.unsubscribe();
 
-            // Mark device offline
-            console.log('  → Marking device offline...');
-            console.debug('[DEBUG] Calling setOffline() with deviceId:', this.deviceId);
-            await this.remoteChannel.setOffline(this.deviceId);
+            // Only the current owner may change the shared device row.
+            if (markOffline && await this.hasInstanceOwnership()) {
+                console.log('  → Marking device offline...');
+                console.debug('[DEBUG] Calling setOffline() with deviceId:', this.deviceId);
+                await this.remoteChannel.setOffline(this.deviceId);
+            } else {
+                console.debug('[DEBUG] Skipping shared offline write — not the current owner');
+            }
 
             // Drain any config write still in flight - a rotation can land as
             // teardown begins, and losing it costs the next start a browser.
@@ -860,6 +915,9 @@ export class MCPDevice {
             console.error('Shutdown error:', error.message);
             console.debug('[DEBUG] Shutdown error stack:', error.stack);
             await captureRemote('remote_device_shutdown_error', { error });
+        } finally {
+            try { await this.instanceLease?.release(); }
+            catch (error: any) { console.error('Failed to release remote device ownership:', error?.message); }
         }
     }
 }
@@ -889,6 +947,6 @@ if (isMainModule) {
         console.log('🔓 Session persistence disabled — re-authorization required on every start');
     }
 
-    const device = new MCPDevice(options);
-    device.start();
+    const device = new MCPDevice({ ...options, onOwnershipLost: () => exitProcess(1) });
+    void device.start().then((started) => { if (!started) exitProcess(1); });
 }

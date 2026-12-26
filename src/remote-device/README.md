@@ -58,6 +58,16 @@ The local process must be running for remote tool calls to reach your computer.
 - Press `Ctrl+C` to stop it temporarily.
 - Start the same `remote` command again to reconnect.
 - Stopping the process does not remove saved credentials or revoke the device.
+- One remote connector may own a config profile at a time, even when different
+  installation paths are used. A second launch exits without starting another
+  local MCP child or marking the shared device offline. The owner PID is shown
+  in the refusal message. A crashed owner is recovered when its PID is gone;
+  if the PID was reused, the OS process start time is checked when available.
+  The runtime lock is separate from `device.json` and contains no credentials.
+  Do not delete it while a connector is running; a stale lock is recovered
+  automatically when the owner is proven dead. A live PID is never evicted
+  merely because it is slow or unresponsive. If the host cannot verify an
+  owner PID (for example on a shared profile), the new launch fails closed.
 
 ## How it works
 
