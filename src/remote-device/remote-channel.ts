@@ -129,6 +129,8 @@ const PENDING_RECOVERY_BATCH_SIZE = 100;
 /** Periodic scan for pending calls whose doorbell was missed while joined. The
  * atomic pending->executing claim makes an overlapping scan harmless. */
 export const PENDING_SWEEP_INTERVAL_MS = 15 * 1000;
+/** Upper bound for one sweep. A hung query must not block later sweeps forever. */
+export const PENDING_SWEEP_DEADLINE_MS = 20 * 1000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -310,6 +312,7 @@ export class RemoteChannel {
     private tokenRefreshInterval: NodeJS.Timeout | null = null;
     private pendingSweepInterval: NodeJS.Timeout | null = null;
     private pendingSweepInFlight = false;
+    private pendingSweepDeadlineMs = PENDING_SWEEP_DEADLINE_MS;
 
     private _user: User | null = null;
     get user(): User | null { return this._user; }
@@ -1733,9 +1736,23 @@ export class RemoteChannel {
     private async sweepPendingCalls(): Promise<void> {
         if (this.pendingSweepInFlight || !this.channelReady || !this.canRecoverPendingCalls()) return;
         this.pendingSweepInFlight = true;
+        let deadline: NodeJS.Timeout | null = null;
         try {
-            await this.recoverPendingCalls('after periodic sweep');
+            // Promise.race attaches handlers to both sides, so a late rejection
+            // of the abandoned scan is handled and cannot surface unhandled.
+            await Promise.race([
+                this.recoverPendingCalls('after periodic sweep'),
+                new Promise<void>((resolve) => {
+                    deadline = setTimeout(() => {
+                        console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; releasing the sweep slot`);
+                        resolve();
+                    }, this.pendingSweepDeadlineMs);
+                    // Not unref'd: the timer is cleared in finally, and an unref'd
+                    // deadline let a hung scan end the process silently.
+                }),
+            ]);
         } finally {
+            if (deadline) clearTimeout(deadline);
             this.pendingSweepInFlight = false;
         }
     }
