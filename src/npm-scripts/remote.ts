@@ -3,6 +3,7 @@ import os from 'os';
 import { captureRemote } from '../utils/capture.js';
 import { startDeviceLog } from '../remote-device/diagnostics/device-log.js';
 import { startTerminalTimestamps } from '../utils/terminal-timestamps.js';
+import { exitProcess } from '../utils/exit-process.js';
 
 const BLUE = '\x1b[34m';
 const RESET = '\x1b[0m';
@@ -109,6 +110,6 @@ Note:
         }
     }
 
-    const device = new MCPDevice({ persistSession });
-    await device.start();
+    const device = new MCPDevice({ persistSession, onOwnershipLost: () => exitProcess(1) });
+    if (!(await device.start())) exitProcess(1);
 }
