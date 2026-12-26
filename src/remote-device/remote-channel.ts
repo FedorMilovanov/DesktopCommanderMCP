@@ -143,6 +143,11 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+// One delayed result-write retry after an ambiguous outcome: a network
+// partition can outlast the immediate retry, and the completed tool's result
+// is already computed — one compare-and-set rewrite 30 s later rescues it
+// instead of leaving the caller to wait out the call timeout.
+const RESULT_WRITE_RETRY_DELAY_MS = 30_000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -259,6 +264,10 @@ export class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost = false;
     private handlingSignedOut = false;
+    /** Delay before the single delayed result-write retry; tests shorten it. */
+    private resultWriteRetryDelayMs = RESULT_WRITE_RETRY_DELAY_MS;
+    /** Call ids with a delayed result-write retry already scheduled. */
+    private pendingResultRetries = new Set<string>();
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -1606,7 +1615,7 @@ export class RemoteChannel {
         status: string,
         result: any = null,
         errorMessage: string | null = null,
-        options?: { expectedStatus?: string },
+        options?: { expectedStatus?: string; delayedRetry?: boolean },
     ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
@@ -1676,6 +1685,7 @@ export class RemoteChannel {
                 const classified = classifyAmbiguousResultWrite(status, rowStatus);
                 finishWrite(classified);
                 if (classified === 'unknown') {
+                    this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
                     console.error('[DEBUG] Result write outcome unknown (transport failure).');
                     await captureRemote('remote_channel_update_call_result_unknown', {
                         outcome: 'unknown',
@@ -1714,11 +1724,18 @@ export class RemoteChannel {
                     const fallbackMessage = httpStatus === 413
                         ? 'Result too large to store'
                         : 'Result could not be stored (PostgreSQL 22P05)';
+                    // The fallback is a compare-and-set like every other
+                    // terminal write: the row only reaches it from a gateway
+                    // rejection that committed nothing, so it must still be
+                    // `executing` (or in the caller's expected state) — and if
+                    // another writer terminalized it in the meantime, this
+                    // write must match nothing instead of overwriting them.
                     const fallback = await this.updateCallResult(
                         callId,
                         'failed',
                         null,
                         fallbackMessage,
+                        { expectedStatus: options?.expectedStatus ?? 'executing' },
                     );
                     return fallback === 'confirmed' ? 'rejection_reported' : fallback;
                 }
@@ -1739,6 +1756,7 @@ export class RemoteChannel {
                 continue;
             }
             finishWrite('unknown');
+            this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
             console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
             await captureRemote('remote_channel_update_call_result_error', {
                 outcome: 'unknown',
@@ -1756,10 +1774,26 @@ export class RemoteChannel {
             finishWrite('confirmed');
             return 'confirmed';
         }
+        if (count === 0 || count === null) {
+            // A zero or missing count is not proof of what landed. A retry that
+            // matched nothing can mean the earlier attempt committed after all
+            // (the read-back that saw `executing` raced its commit), and a
+            // committed write can arrive without a count header. The row's own
+            // status settles both: intended status means confirmed, the other
+            // terminal status means another writer won. Anything else keeps
+            // the previous outcome for this count.
+            const rowStatus = await this.readCallStatus(callId);
+            const classified = classifyAmbiguousResultWrite(status, rowStatus);
+            if (classified !== 'unknown') {
+                finishWrite(classified);
+                return classified;
+            }
+        }
         if (count === 0) {
             finishWrite('not_applied');
             return 'not_applied';
         }
+        this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
         finishWrite('unconfirmed');
         return 'unconfirmed';
     }
@@ -1800,6 +1834,47 @@ export class RemoteChannel {
             return null;
         }
     }
+
+    /**
+     * Schedule the single delayed result-write retry for an ambiguous outcome
+     * (`unknown`/`unconfirmed`): the immediate attempt and its one retry both
+     * failed, most likely because the transport is down, and the computed
+     * result would otherwise be lost when the backend sweep terminalizes the
+     * still-`executing` row. The delayed rewrite is a compare-and-set on the
+     * expected status (default `executing`), so it can never overwrite a
+     * terminal row, and it carries the identical payload, so it is idempotent
+     * even if an earlier attempt had in fact committed. Bounded: at most one
+     * delayed retry per call, never rescheduled by the delayed call itself,
+     * dropped silently if the channel is shutting down, signed out, or on a
+     * new auth generation by the time it fires — the backend reconciliation
+     * owns the row from there. Deterministic rejections never schedule: the
+     * payload, not the transport, is the problem. The timer is unref'd so a
+     * pending retry never keeps a dying process alive.
+     */
+    private scheduleDelayedResultRetry(
+        callId: string,
+        status: string,
+        result: unknown,
+        errorMessage: string | null,
+        options?: { expectedStatus?: string; delayedRetry?: boolean },
+    ): void {
+        if (options?.delayedRetry) return;
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (this.pendingResultRetries.has(callId)) return;
+        this.pendingResultRetries.add(callId);
+        const generation = this.authGeneration;
+        const timer = setTimeout(() => {
+            this.pendingResultRetries.delete(callId);
+            if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+            if (generation !== this.authGeneration) return;
+            void this.updateCallResult(callId, status, result, errorMessage, {
+                expectedStatus: options?.expectedStatus ?? 'executing',
+                delayedRetry: true,
+            }).catch(() => {});
+        }, this.resultWriteRetryDelayMs);
+        timer.unref?.();
+    }
+
     /**
      * Reachable means all of it is true at once: the private channel is
      * joined, the join's status write landed, and the local executor answers.

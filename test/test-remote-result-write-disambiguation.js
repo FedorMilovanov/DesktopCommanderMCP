@@ -25,9 +25,12 @@ const DEVICE_ID = 'device-1';
  * what each PATCH returns (or throws); it is given the 1-based attempt number.
  * Every call is recorded so a test can assert exactly what was sent.
  */
-function makeClient({ rows = [], onUpdate } = {}) {
+function makeClient({ rows = [], onUpdate, staleSelects = 0 } = {}) {
   // The rows are the source of truth and are shared with the caller, so a
   // handler that simulates the server committing can mutate them directly.
+  // `staleSelects` makes the first N status read-backs observe the pre-commit
+  // `executing` status even after the row changed underneath, simulating a
+  // read that raced the commit it is trying to observe.
   const state = new Map(rows.map((row) => [row.id, row]));
   const calls = [];
 
@@ -59,6 +62,10 @@ function makeClient({ rows = [], onUpdate } = {}) {
         }
         calls.push({ mode, selectColumns, filters: { ...filters } });
         const row = state.get(filters.id);
+        if (staleSelects > 0) {
+          staleSelects--;
+          return Promise.resolve({ data: row ? [{ status: 'executing' }] : [], error: null }).then(resolve, reject);
+        }
         return Promise.resolve({ data: row ? [{ status: row.status }] : [], error: null }).then(resolve, reject);
       },
     };
@@ -237,6 +244,185 @@ async function runTests() {
 
     assert.equal(await rc.updateCallResult('raced-retry', 'completed', { ok: true }), 'not_applied');
     assert.equal(rows[0].status, 'failed', 'the terminal row must survive the retry');
+  }
+
+  {
+    // The first attempt committed but its acknowledgement was lost, and the
+    // read-back raced the commit: it still saw `executing`, so the (correct)
+    // compare-and-set retry matched nothing. The row itself settles it — it is
+    // already `completed` with the intended result, so the outcome is
+    // `confirmed`, not a false `not_applied`.
+    const rows = [completedRow('stale-read-retry')];
+    const client = makeClient({
+      rows,
+      staleSelects: 1,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt === 1) {
+          // The server committed before its reply was lost.
+          rows[0].status = payload.status;
+          rows[0].result = payload.result;
+          throw new TypeError('fetch failed');
+        }
+        assert.equal(filters.status, 'executing', 'the retry must be conditional on the observed status');
+        return { error: null, count: 0, status: 204 }; // CAS matched nothing: already terminal
+      },
+    });
+    const rc = makeRemoteChannel(client);
+
+    assert.equal(await rc.updateCallResult('stale-read-retry', 'completed', { ok: true }), 'confirmed');
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 2);
+    assert.equal(rows[0].status, 'completed');
+    assert.deepEqual(rows[0].result, { ok: true }, 'the committed result must survive');
+  }
+
+  {
+    // A successful PATCH whose row-count header is missing: with no error and
+    // no count the outcome is normally `unconfirmed`, but the row read-back
+    // shows the intended status committed, so it is `confirmed`.
+    const rows = [completedRow('count-missing-committed')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload) => {
+        rows[0].status = payload.status;
+        rows[0].result = payload.result;
+        return { error: null, count: null, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+
+    assert.equal(await rc.updateCallResult('count-missing-committed', 'completed', { ok: true }), 'confirmed');
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 1);
+  }
+
+  {
+    // The same missing count, but the row is still `executing`: nothing landed
+    // and nothing can prove otherwise, so the outcome stays `unconfirmed`.
+    const rows = [completedRow('count-missing-unlanded')];
+    const client = makeClient({
+      rows,
+      onUpdate: () => ({ error: null, count: null, status: 204 }),
+    });
+    const rc = makeRemoteChannel(client);
+
+    assert.equal(await rc.updateCallResult('count-missing-unlanded', 'completed', { ok: true }), 'unconfirmed');
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 1);
+    assert.equal(rows[0].status, 'executing');
+  }
+
+  {
+    // A deterministic 413 rejection: the text-only `failed` fallback must be a
+    // compare-and-set on `executing` too. An unconditional fallback PATCH could
+    // overwrite a terminal row another writer committed after the rejection.
+    const rows = [completedRow('too-large-fallback-cas')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt === 1) return { error: { message: 'payload too large' }, count: null, status: 413 };
+        assert.equal(filters.status, 'executing', 'the fallback must be conditional on the row still executing');
+        assert.equal('result' in payload, false, 'the fallback must not resend the rejected result');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+
+    assert.equal(await rc.updateCallResult('too-large-fallback-cas', 'completed', { huge: 'x'.repeat(100) }), 'rejection_reported');
+    const updates = client.calls.filter((call) => call.mode === 'update');
+    assert.equal(updates.length, 2);
+    assert.equal(updates[1].payload.status, 'failed');
+    assert.equal(rows[0].status, 'failed');
+  }
+
+  {
+    // The fallback's compare-and-set loses its race: the backend terminalized
+    // the row after the 413. The fallback must report `not_applied` and the
+    // terminal row (here `completed` with its own result) must survive.
+    const rows = [completedRow('too-large-fallback-raced')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt === 1) return { error: { message: 'payload too large' }, count: null, status: 413 };
+        rows[0].status = 'completed';
+        rows[0].result = { from: 'backend' };
+        return { error: null, count: 0, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+
+    assert.equal(await rc.updateCallResult('too-large-fallback-raced', 'completed', { huge: 'x'.repeat(100) }), 'not_applied');
+    assert.equal(rows[0].status, 'completed', 'the terminal row must survive the fallback');
+    assert.deepEqual(rows[0].result, { from: 'backend' });
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  {
+    // A network partition longer than the immediate retry window: both attempts
+    // fail, the outcome is `unknown`, and the row stays `executing`. One
+    // delayed compare-and-set retry then rescues the already-computed result
+    // once the transport is back, instead of leaving the caller to time out.
+    const rows = [completedRow('delayed-retry-rescues')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt <= 2) throw new TypeError('fetch failed');
+        assert.equal(filters.status, 'executing', 'the delayed retry must be a compare-and-set');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-rescues', 'completed', { ok: true }), 'unknown');
+    assert.equal(rows[0].status, 'executing', 'the result is not saved yet when the caller is answered');
+    await sleep(250);
+    assert.equal(rows[0].status, 'completed', 'the delayed retry must land the result');
+    assert.deepEqual(rows[0].result, { ok: true });
+    const updates = client.calls.filter((call) => call.mode === 'update');
+    assert.equal(updates.length, 3, 'initial attempt, immediate retry, one delayed retry');
+    assert.deepEqual(updates[2].payload.result, { ok: true }, 'the delayed retry carries the same result');
+  }
+
+  {
+    // A permanently dead transport: the delayed retry also fails and must not
+    // reschedule itself — the series stays bounded at four PATCHes.
+    const rows = [completedRow('delayed-retry-bounded')];
+    const client = makeClient({
+      rows,
+      onUpdate: () => { throw new TypeError('fetch failed'); },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-bounded', 'completed', { ok: true }), 'unknown');
+    await sleep(250);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 4,
+      'initial + immediate retry + one delayed attempt with its own immediate retry');
+    await sleep(200);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 4,
+      'the delayed retry must never reschedule itself');
+    assert.equal(rows[0].status, 'executing');
+  }
+
+  {
+    // Shutdown between scheduling and firing: the delayed retry must not write.
+    // The process is going away; the backend reconciliation owns the row.
+    const rows = [completedRow('delayed-retry-shutdown')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt <= 2) throw new TypeError('fetch failed');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelayMs = 25;
+
+    assert.equal(await rc.updateCallResult('delayed-retry-shutdown', 'completed', { ok: true }), 'unknown');
+    rc.shuttingDown = true;
+    await sleep(250);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 2,
+      'no write may fire after shutdown');
+    assert.equal(rows[0].status, 'executing');
   }
 
   console.log('✅ Remote result-write disambiguation tests passed');
