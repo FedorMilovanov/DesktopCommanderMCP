@@ -181,18 +181,38 @@ async function runTests() {
     } finally { cleanup(); }
   })));
 
-  results.push(await test('RemoteChannel fences claims, heartbeat, and offline writes when ownership is false', async () => {
+  results.push(await test('RemoteChannel fences registration, pending recovery, claims, heartbeat, and offline writes when ownership is false', async () => {
     const channel = new RemoteChannel();
     let accesses = 0;
     channel.client = { from() { accesses++; throw new Error('unexpected database access'); }, auth: { getSession() { accesses++; throw new Error('unexpected auth access'); } } };
     channel.deviceId = 'shared-device';
     channel.setOwnershipGuard(async () => false);
     await channel.registerDevice({}, 'shared-device', 'host', () => {});
+    await channel.recoverPendingCalls();
     await channel.onDoorbell({ call_id: 'call', device_id: 'shared-device' }, 'recovery');
     await channel.updateHeartbeat();
     assert.equal(await channel.setOnlineStatus('shared-device', 'online'), false);
     await channel.setOffline('shared-device');
     assert.equal(accesses, 0);
+  }));
+
+  results.push(await test('pending recovery stops before dispatch if ownership is lost during its database query', async () => {
+    const channel = new RemoteChannel();
+    let checks = 0;
+    let queries = 0;
+    let dispatches = 0;
+    const query = {
+      select() { return this; }, eq() { return this; }, gt() { return this; }, order() { return this; },
+      async limit() { return { data: [{ id: 'call', device_id: 'shared-device' }], error: null }; },
+    };
+    channel.client = { from() { queries++; return query; } };
+    channel.deviceId = 'shared-device';
+    channel.setOwnershipGuard(async () => ++checks === 1);
+    channel.onDoorbell = async () => { dispatches++; };
+    await channel.recoverPendingCalls('test');
+    assert.equal(queries, 1);
+    assert.equal(checks, 2);
+    assert.equal(dispatches, 0);
   }));
 
   results.push(await test('SIGNED_OUT remains re-entrant safe while ownership lookup is pending', async () => {
