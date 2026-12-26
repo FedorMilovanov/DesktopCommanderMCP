@@ -240,6 +240,54 @@ async function runTests() {
     assert.equal(recoveryCalls, 1, 'a join that becomes ready must trigger one pending-call recovery scan');
   }
 
+  // Periodic sweep: a doorbell missed during a socket gap is recovered while
+  // the channel stays joined, without waiting for another reconnect.
+  {
+    const rows = [baseRow('missed-while-gap')];
+    const { rc, delivered, client } = makeRemoteChannel(rows);
+    await rc.sweepPendingCalls();
+    assert.deepEqual(delivered.map((payload) => payload.new.id), ['missed-while-gap'],
+      'periodic sweep must claim a live pending call without a reconnect');
+    assert.equal(rows[0].status, 'executing');
+
+    await rc.sweepPendingCalls();
+    assert.equal(delivered.length, 1, 'a second sweep must not deliver an already claimed call');
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 1,
+      'the already-claimed call must not be claimed twice');
+  }
+
+  {
+    const rows = [baseRow('not-ready')];
+    const { rc, delivered, client } = makeRemoteChannel(rows);
+    rc.channelReady = false;
+    await rc.sweepPendingCalls();
+    assert.equal(delivered.length, 0, 'sweep must not run while the channel is not ready');
+    assert.equal(client.calls.length, 0, 'sweep must not query while the channel is not ready');
+    assert.equal(rows[0].status, 'pending');
+  }
+
+  {
+    const rows = [baseRow('overlap')];
+    const { rc, client } = makeRemoteChannel(rows);
+    await Promise.all([rc.sweepPendingCalls(), rc.sweepPendingCalls(), rc.sweepPendingCalls()]);
+    assert.equal(client.calls.filter((call) => call.mode === 'select').length, 1,
+      'overlapping sweep ticks must collapse into one scan');
+    assert.equal(rc.pendingSweepInFlight, false, 'the in-flight flag must clear after a scan');
+  }
+
+  {
+    const rc = new RemoteChannel();
+    rc.client = {};
+    rc.deviceId = DEVICE_ID;
+    rc.startPendingSweep();
+    const timer = rc.pendingSweepInterval;
+    assert(timer, 'sweep timer must start with the heartbeat');
+    rc.startPendingSweep();
+    assert.equal(rc.pendingSweepInterval, timer, 'starting the sweep twice must not create a second timer');
+    rc.stopPendingSweep();
+    assert.equal(rc.pendingSweepInterval, null, 'stopping the sweep must clear the timer');
+  }
+
   console.log('✅ Remote pending-call recovery tests passed');
 }
 
