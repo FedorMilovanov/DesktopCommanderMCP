@@ -35,6 +35,23 @@ export function stripNullBytes<T>(value: T): T {
     return value;
 }
 
+/**
+ * Classify a result write whose acknowledgement was lost, using the call row's
+ * own status. `null` (the row could not be read) is evidence of nothing, so it
+ * stays `unknown`. A row already in the intended status means the write
+ * committed; a row in the other terminal status means another writer got there
+ * first; a row still `executing`/`pending` means the write never landed.
+ */
+function classifyAmbiguousResultWrite(
+    intendedStatus: string,
+    rowStatus: string | null,
+): 'confirmed' | 'not_applied' | 'unknown' {
+    if (rowStatus === null) return 'unknown';
+    if (rowStatus === intendedStatus) return 'confirmed';
+    if (rowStatus === 'completed' || rowStatus === 'failed') return 'not_applied';
+    return 'unknown';
+}
+
 
 export interface AuthSession {
     access_token: string;
@@ -126,6 +143,21 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+// Delayed result-write retries after an ambiguous outcome: a network
+// partition can outlast the immediate retry, and the completed tool's result
+// is already computed — compare-and-set rewrites 30 s, ~4 min and ~15 min
+// later rescue it instead of leaving the caller to wait out the call timeout.
+// Bounded to these three steps; a reconnect never re-drives this device's own
+// `executing` rows, so if every step fails the backend sweep owns the row.
+// A reconnect flushes pending retries immediately (see flushPendingResultRetries).
+const RESULT_WRITE_RETRY_DELAY_MS = 30_000;
+const RESULT_WRITE_RETRY_SECOND_DELAY_MS = 240_000;
+const RESULT_WRITE_RETRY_THIRD_DELAY_MS = 900_000;
+/** Periodic scan for pending calls whose doorbell was missed while joined. The
+ * atomic pending->executing claim makes an overlapping scan harmless. */
+export const PENDING_SWEEP_INTERVAL_MS = 15 * 1000;
+/** Upper bound for one sweep. A hung query must not block later sweeps forever. */
+export const PENDING_SWEEP_DEADLINE_MS = 20 * 1000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -244,6 +276,18 @@ export class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost = false;
     private handlingSignedOut = false;
+    /** Delays before the bounded delayed result-write retries; tests shorten them. */
+    private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS, RESULT_WRITE_RETRY_THIRD_DELAY_MS];
+    /** Scheduled delayed result-write retries by call id, flushed early on reconnect. */
+    private pendingResultRetries = new Map<string, {
+        status: string;
+        result: unknown;
+        errorMessage: string | null;
+        expectedStatus?: string;
+        step: number;
+        generation: number;
+        timer: NodeJS.Timeout;
+    }>();
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -307,6 +351,9 @@ export class RemoteChannel {
     private heartbeatListenerRegistered = false;
     /** Our own fixed-cadence auth refresh timer — see TOKEN_REFRESH_INTERVAL_MS. */
     private tokenRefreshInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInFlight = false;
+    private pendingSweepDeadlineMs = PENDING_SWEEP_DEADLINE_MS;
 
     private _user: User | null = null;
     get user(): User | null { return this._user; }
@@ -883,6 +930,9 @@ export class RemoteChannel {
     }
 
     private recoverAfterMqttChange(reason: string): void {
+        // A genuine reconnect flushes computed results; periodic sweeps must
+        // preserve each delayed retry's backoff schedule.
+        this.flushPendingResultRetries();
         this.recoverPendingCalls(reason).catch((error: any) => {
             console.error(`[DEBUG] Pending call recovery failed (${reason}):`, error?.message);
         });
@@ -962,6 +1012,7 @@ export class RemoteChannel {
         // Broadcast is only a wake-up signal; mcp_remote_calls is the durable
         // queue. Drain calls whose doorbell was missed while disconnected. Each
         // row still goes through the atomic pending -> executing claim.
+        this.flushPendingResultRetries();
         this.recoverPendingCalls().catch((error: any) => {
             console.error('[DEBUG] Pending call recovery failed:', error?.message);
         });
@@ -1151,13 +1202,12 @@ export class RemoteChannel {
      * The follow-up onDoorbell() call performs the existing conditional claim,
      * which makes this safe against a doorbell arriving at the same time.
      */
-    private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
-        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
+    private async recoverPendingCalls(reason = 'after reconnect', signal?: AbortSignal): Promise<void> {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls() || (this.ownershipGuard && !(await this.ownsInstance()))) {
             return;
         }
-        if (this.ownershipGuard && !(await this.ownsInstance())) return;
 
-        const { data: pending, error } = await this.client
+        let query = this.client
             .from('mcp_remote_calls')
             .select('id,device_id')
             .eq('device_id', this.deviceId)
@@ -1165,6 +1215,11 @@ export class RemoteChannel {
             .gt('timeout_at', 'now')
             .order('created_at', { ascending: true })
             .limit(PENDING_RECOVERY_BATCH_SIZE);
+        // Cancels the HTTP request itself when the sweep deadline passes.
+        if (signal) query = query.abortSignal(signal);
+        const { data: pending, error } = await query;
+        // A response that arrives after the deadline must not claim or dispatch anything.
+        if (signal?.aborted) return;
 
         if (error) {
             console.error('[DEBUG] Failed to query pending calls after reconnect:', error.message);
@@ -1183,10 +1238,9 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.canRecoverPendingCalls()) {
+            if (!this.canRecoverPendingCalls() || signal?.aborted || (this.ownershipGuard && !(await this.ownsInstance()))) {
                 break;
             }
-            if (this.ownershipGuard && !(await this.ownsInstance())) break;
             observeTransport({
                 stage: 'call_recovery_started',
                 operation: 'recovery_scan',
@@ -1199,6 +1253,89 @@ export class RemoteChannel {
                 call_id: row.id,
                 device_id: row.device_id,
             }, 'recovery');
+        }
+    }
+
+    /**
+     * Startup-only recovery for calls a previous process of this device claimed
+     * but never terminalized. A row left `executing` past its own `timeout_at`
+     * has no result: the writer is gone and the hosted deadline has passed, so
+     * the caller would otherwise wait out the full timeout for an answer that
+     * cannot arrive.
+     *
+     * The write is a compare-and-set on `status = 'executing'`, so it can never
+     * overwrite a `completed`/`failed` row that a late write or the backend
+     * reconciliation terminalized first. It never re-executes the tool: a
+     * restarted process cannot know whether the previous one ran it, and
+     * re-running a non-idempotent tool is worse than an honest failure.
+     *
+     * Runs once per process start, never on reconnect: an `executing` row owned
+     * by a live process is that process's in-flight call, not stale work.
+     */
+    async recoverStaleExecutingCalls(): Promise<void> {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
+            return;
+        }
+
+        let stale: { id: string; device_id: string; tool_name: string; created_at: string; timeout_at: string }[];
+        try {
+            const { data, error } = await this.client
+                .from('mcp_remote_calls')
+                .select('id,device_id,tool_name,created_at,timeout_at')
+                .eq('device_id', this.deviceId)
+                .eq('status', 'executing')
+                .lt('timeout_at', 'now')
+                .order('created_at', { ascending: true })
+                .limit(PENDING_RECOVERY_BATCH_SIZE);
+            if (error) {
+                console.error('[DEBUG] Failed to query stale executing calls at startup:', error.message);
+                await captureRemote('remote_channel_stale_executing_recovery_error', {
+                    errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                        ? error.code.toUpperCase()
+                        : undefined,
+                }).catch(() => { });
+                return;
+            }
+            stale = data ?? [];
+        } catch (scanError: any) {
+            // Startup recovery is best-effort: a failed scan must never stop the
+            // device from coming online.
+            console.error('[DEBUG] Stale executing recovery scan threw:', scanError?.message);
+            await captureRemote('remote_channel_stale_executing_recovery_error', {
+                errorCode: typeof scanError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(scanError.code)
+                    ? scanError.code.toUpperCase()
+                    : undefined,
+            }).catch(() => { });
+            return;
+        }
+
+        if (!stale.length) return;
+
+        console.log(`🧹 Recovering ${stale.length} expired executing remote call${stale.length === 1 ? '' : 's'} at startup`);
+        captureRemote('remote_channel_stale_executing_recovery', {
+            stale_count: stale.length,
+            batch_capped: stale.length === PENDING_RECOVERY_BATCH_SIZE,
+        }).catch(() => { });
+
+        const message = 'Device restarted before the result could be saved; the tool may have already run.';
+        for (const row of stale) {
+            if (!this.canRecoverPendingCalls()) {
+                break;
+            }
+            observeTransport({
+                stage: 'call_recovery_started',
+                operation: 'stale_executing_scan',
+                outcome: 'started',
+                callId: row.id,
+                deviceId: row.device_id,
+                userId: this.user?.id,
+            });
+            const outcome = await this.updateCallResult(row.id, 'failed', null, message, { expectedStatus: 'executing' });
+            if (outcome !== 'confirmed') {
+                // 'not_applied' means another writer terminalized it first; anything
+                // else is ambiguous and is left for the backend reconciliation policy.
+                console.debug(`[DEBUG] Stale executing recovery for ${row.id} ended as ${outcome}.`);
+            }
         }
     }
 
@@ -1523,7 +1660,13 @@ export class RemoteChannel {
         }
     }
 
-    async updateCallResult(callId: string, status: string, result: any = null, errorMessage: string | null = null): Promise<void> {
+    async updateCallResult(
+        callId: string,
+        status: string,
+        result: any = null,
+        errorMessage: string | null = null,
+        options?: { expectedStatus?: string; delayedRetry?: number },
+    ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
         }
@@ -1539,19 +1682,10 @@ export class RemoteChannel {
         const updateData: { status: string; result?: unknown; error_message?: string } = { status };
 
         // Strip NUL (U+0000) before it reaches the jsonb `result` column.
-        // jsonb cannot store  and rejects the whole write (Postgres 22P05),
-        // which otherwise leaves the call stuck 'executing' → the user waits out
-        // a 5-minute timeout for a tool that actually ran. Common with binary
-        // file reads / process output. error_message is text, so it's exempt.
+        // jsonb cannot store it and rejects the whole write (Postgres 22P05).
         if (result !== null) updateData.result = stripNullBytes(result);
-        // Postgres `text` rejects NUL too (not just jsonb) — a NUL-bearing error
-        // message would fail this terminal write, and because result === null the
-        // fallback below wouldn't fire, stranding the call until the 5-min timeout.
         if (errorMessage !== null) updateData.error_message = stripNullBytes(errorMessage);
 
-        // Gated: the size is only knowable by serializing, and results reach
-        // 13 MB — doing that eagerly for a log line would cost more than the
-        // rest of this function.
         if (process.env.DEBUG_MODE === 'true') {
             console.debug(
                 `[DEBUG] Updating call result: ${callId} status=${status}` +
@@ -1559,30 +1693,272 @@ export class RemoteChannel {
             );
         }
 
-        const { error, count } = await this.client
+        const writeStartedAt = Date.now();
+        const writeObservation = observeTransport({
+            stage: 'operation_start',
+            operation: 'result_write',
+            callId,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+        });
+        let writeFinished = false;
+        const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejected') => {
+            if (writeFinished) return;
+            writeFinished = true;
+            observeTransport({
+                stage: 'operation_end',
+                operation: 'result_write',
+                operationId: writeObservation?.operation_id,
+                durationMs: Math.min(86_400_000, Math.max(0, Date.now() - writeStartedAt)),
+                outcome,
+                callId,
+                deviceId: this.deviceId,
+                userId: this.user?.id,
+            });
+        };
+
+        // A write whose acknowledgement was lost is ambiguous: it may have
+        // committed or never landed. The row's own status settles which, and only
+        // a row still `executing` may be retried — the retry is a compare-and-set
+        // on that status, so it can never overwrite a terminal row another writer
+        // committed in between. At most one retry, so a dead transport cannot
+        // turn one result into an unbounded series of PATCHes.
+        let response: { error: any; count: number | null; status: number };
+        let attempt = 0;
+        for (;;) {
+            attempt++;
+            try {
+                response = await this.attemptCallResultWrite(
+                    callId,
+                    updateData,
+                    attempt === 1 ? options : { expectedStatus: 'executing' },
+                );
+            } catch (writeError: any) {
+                const rowStatus = await this.readCallStatus(callId);
+                if (attempt === 1 && rowStatus === 'executing') {
+                    console.debug(`[DEBUG] Result write for ${callId} did not land; retrying once.`);
+                    continue;
+                }
+                const classified = classifyAmbiguousResultWrite(status, rowStatus);
+                finishWrite(classified);
+                if (classified === 'unknown') {
+                    this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+                    console.error('[DEBUG] Result write outcome unknown (transport failure).');
+                    await captureRemote('remote_channel_update_call_result_unknown', {
+                        outcome: 'unknown',
+                        errorCode: typeof writeError?.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(writeError.code)
+                            ? writeError.code.toUpperCase()
+                            : undefined,
+                    }).catch(() => {});
+                }
+                return classified;
+            }
+
+            const { error, count, status: httpStatus } = response;
+            if (!error) break;
+
+            // Use a text-only receipt only for known deterministic rejections:
+            // PostgreSQL JSONB (400/22P05) and body-too-large (413). status=0,
+            // 5xx, and other errors have ambiguous commit outcomes.
+            const deterministicRejection =
+                (httpStatus === 400 && error.code === '22P05') ||
+                httpStatus === 413; // Request Entity Too Large: the gateway rejected the body before commit.
+            if (deterministicRejection) {
+                const shouldWriteFallback = result !== null && status !== 'failed';
+                // Close the PATCH timing as soon as its outcome is known. Do this
+                // before telemetry delivery or a separate fallback write can add latency.
+                finishWrite('rejected');
+                console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
+                await captureRemote('remote_channel_update_call_result_error', {
+                    outcome: 'unknown',
+                    errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                        ? error.code.toUpperCase()
+                        : undefined,
+                    httpStatus,
+                }).catch(() => {});
+
+                if (shouldWriteFallback) {
+                    const fallbackMessage = httpStatus === 413
+                        ? 'Result too large to store'
+                        : 'Result could not be stored (PostgreSQL 22P05)';
+                    // The fallback is a compare-and-set like every other
+                    // terminal write: the row only reaches it from a gateway
+                    // rejection that committed nothing, so it must still be
+                    // `executing` (or in the caller's expected state) — and if
+                    // another writer terminalized it in the meantime, this
+                    // write must match nothing instead of overwriting them.
+                    const fallback = await this.updateCallResult(
+                        callId,
+                        'failed',
+                        null,
+                        fallbackMessage,
+                        { expectedStatus: options?.expectedStatus ?? 'executing' },
+                    );
+                    return fallback === 'confirmed' ? 'rejection_reported' : fallback;
+                }
+                return 'unknown';
+            }
+
+            // Ambiguous HTTP failure: read the row back before giving up. A row
+            // already terminal means the outcome is known after all; a row still
+            // `executing` means this write never landed and one retry is safe.
+            const rowStatus = await this.readCallStatus(callId);
+            const classified = classifyAmbiguousResultWrite(status, rowStatus);
+            if (classified !== 'unknown') {
+                finishWrite(classified);
+                return classified;
+            }
+            if (attempt === 1 && rowStatus === 'executing') {
+                console.debug(`[DEBUG] Result write for ${callId} is still ${rowStatus}; retrying once.`);
+                continue;
+            }
+            finishWrite('unknown');
+            this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+            console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
+            await captureRemote('remote_channel_update_call_result_error', {
+                outcome: 'unknown',
+                errorCode: typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(error.code)
+                    ? error.code.toUpperCase()
+                    : undefined,
+                httpStatus,
+            }).catch(() => {});
+            return 'unknown';
+        }
+
+        const { count } = response;
+        console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
+        if (count === 1) {
+            finishWrite('confirmed');
+            return 'confirmed';
+        }
+        if (count === 0 || count === null) {
+            // A zero or missing count is not proof of what landed. A retry that
+            // matched nothing can mean the earlier attempt committed after all
+            // (the read-back that saw `executing` raced its commit), and a
+            // committed write can arrive without a count header. The row's own
+            // status settles both: intended status means confirmed, the other
+            // terminal status means another writer won. Anything else keeps
+            // the previous outcome for this count.
+            const rowStatus = await this.readCallStatus(callId);
+            const classified = classifyAmbiguousResultWrite(status, rowStatus);
+            if (classified !== 'unknown') {
+                finishWrite(classified);
+                return classified;
+            }
+        }
+        if (count === 0) {
+            finishWrite('not_applied');
+            return 'not_applied';
+        }
+        this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+        finishWrite('unconfirmed');
+        return 'unconfirmed';
+    }
+
+    /**
+     * One result PATCH. A caller that knows the row must still be in a given
+     * state makes the write a compare-and-set, so a concurrent or late terminal
+     * write can never be overwritten.
+     */
+    private async attemptCallResultWrite(
+        callId: string,
+        updateData: { status: string; result?: unknown; error_message?: string },
+        options?: { expectedStatus?: string },
+    ): Promise<{ error: any; count: number | null; status: number }> {
+        const update = this.client!
             .from('mcp_remote_calls')
             .update(updateData, { count: 'exact' })
             .eq('id', callId);
+        if (options?.expectedStatus) update.eq('status', options.expectedStatus);
+        return update;
+    }
 
-        if (error) {
-            console.error('[DEBUG] Failed to update call result:', error.message);
-            await captureRemote('remote_channel_update_call_result_error', { error });
+    /**
+     * The call row's current status, or null when it cannot be read. Read-only:
+     * after an ambiguous write it is the only way to tell a lost acknowledgement
+     * (the write committed) from one that never landed.
+     */
+    private async readCallStatus(callId: string): Promise<string | null> {
+        try {
+            const { data, error } = await this.client!
+                .from('mcp_remote_calls')
+                .select('status')
+                .eq('id', callId);
+            if (error) return null;
+            const row = Array.isArray(data) ? data[0] as { status?: unknown } | undefined : undefined;
+            return row && typeof row.status === 'string' ? row.status : null;
+        } catch {
+            return null;
+        }
+    }
 
-            // Fail-fast fallback: if the RESULT write failed (sanitize should
-            // prevent the NUL case, but any unstorable payload lands here),
-            // record a terminal 'failed' with a text-only message so the user
-            // gets an immediate, honest error instead of a 5-minute phantom
-            // timeout. Guard against infinite recursion (only for result writes).
-            if (result !== null && status !== 'failed') {
-                await this.updateCallResult(
-                    callId,
-                    'failed',
-                    null,
-                    `Result could not be stored (${error.message})`,
-                );
-            }
-        } else {
-            console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
+    /**
+     * Schedule the next bounded delayed result-write retry for an ambiguous
+     * outcome (`unknown`/`unconfirmed`): the immediate attempt and its one
+     * retry both failed, most likely because the transport is down, and the
+     * computed result would otherwise be lost when the backend sweep
+     * terminalizes the still-`executing` row. Each delayed rewrite is a
+     * compare-and-set on the expected status (default `executing`), so it can
+     * never overwrite a terminal row, and it carries the identical payload,
+     * so it is idempotent even if an earlier attempt had in fact committed.
+     * Bounded by the step list (`resultWriteRetryDelaysMs`): `delayedRetry`
+     * counts the delayed attempts already fired, and the series stops at the
+     * end of the list — a dead transport produces at most eight PATCHes total.
+     * A step is dropped silently if the channel is shutting down, signed out,
+     * or on a new auth generation by the time it fires — the backend
+     * reconciliation owns the row from there. Deterministic rejections never
+     * schedule: the payload, not the transport, is the problem. The timer is
+     * unref'd so a pending retry never keeps a dying process alive.
+     */
+    private scheduleDelayedResultRetry(
+        callId: string,
+        status: string,
+        result: unknown,
+        errorMessage: string | null,
+        options?: { expectedStatus?: string; delayedRetry?: number },
+    ): void {
+        const step = options?.delayedRetry ?? 0;
+        if (step >= this.resultWriteRetryDelaysMs.length) return;
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (this.pendingResultRetries.has(callId)) return;
+        const entry = {
+            status,
+            result,
+            errorMessage,
+            expectedStatus: options?.expectedStatus,
+            step,
+            generation: this.authGeneration,
+            timer: undefined as unknown as NodeJS.Timeout,
+        };
+        entry.timer = setTimeout(() => this.firePendingResultRetry(callId), this.resultWriteRetryDelaysMs[step]);
+        entry.timer.unref?.();
+        this.pendingResultRetries.set(callId, entry);
+    }
+
+    /** Fire one scheduled delayed retry now (timer expiry or reconnect flush). */
+    private firePendingResultRetry(callId: string): void {
+        const entry = this.pendingResultRetries.get(callId);
+        if (!entry) return;
+        this.pendingResultRetries.delete(callId);
+        clearTimeout(entry.timer);
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (entry.generation !== this.authGeneration) return;
+        void this.updateCallResult(callId, entry.status, entry.result, entry.errorMessage, {
+            expectedStatus: entry.expectedStatus ?? 'executing',
+            delayedRetry: entry.step + 1,
+        }).catch(() => {});
+    }
+
+    /**
+     * Fire every pending delayed result-write retry immediately. Called when
+     * recovery starts (reconnect/startup): the transport just came back, so
+     * computed results should not wait out their remaining retry delays.
+     * Guards in the fire path still drop entries the channel can no longer
+     * write for; an empty map is the common case and costs nothing.
+     */
+    private flushPendingResultRetries(): void {
+        for (const callId of [...this.pendingResultRetries.keys()]) {
+            this.firePendingResultRetry(callId);
         }
     }
 
@@ -1686,6 +2062,7 @@ export class RemoteChannel {
             this.updateHeartbeat().catch(() => { /* logged inside */ });
         }, HEARTBEAT_INTERVAL_MS);
         this.startTokenRefresh();
+        this.startPendingSweep();
         console.debug(`[DEBUG] Heartbeat started - connectionCheck: 10s, last_seen: ${HEARTBEAT_INTERVAL_MS}ms, tokenRefresh: ${TOKEN_REFRESH_INTERVAL_MS}ms`);
     }
 
@@ -1729,6 +2106,51 @@ export class RemoteChannel {
             this.connectionCheckInterval = null;
         }
         this.stopTokenRefresh();
+        this.stopPendingSweep();
+    }
+
+    /**
+     * Missed doorbells are otherwise recovered only when the channel next
+     * becomes ready. Scan periodically while joined so a call stranded during a
+     * short socket gap is claimed without waiting for another reconnect.
+     */
+    private startPendingSweep(): void {
+        if (this.pendingSweepInterval) return;
+        this.pendingSweepInterval = setInterval(() => {
+            this.sweepPendingCalls().catch(() => { /* logged inside */ });
+        }, PENDING_SWEEP_INTERVAL_MS);
+        this.pendingSweepInterval.unref?.();
+    }
+
+    private stopPendingSweep(): void {
+        if (this.pendingSweepInterval) {
+            clearInterval(this.pendingSweepInterval);
+            this.pendingSweepInterval = null;
+        }
+    }
+
+    /**
+     * One scan at a time; skipped unless the channel is joined and ready.
+     *
+     * The slot is held until the scan settles, not released early at the
+     * deadline. At the deadline the scan's request is aborted, so a stalled
+     * query cannot pile up one hung operation per tick, and a late response
+     * cannot claim or dispatch after the deadline.
+     */
+    private async sweepPendingCalls(): Promise<void> {
+        if (this.pendingSweepInFlight || !this.channelReady || !this.canRecoverPendingCalls()) return;
+        this.pendingSweepInFlight = true;
+        const controller = new AbortController();
+        const deadline = setTimeout(() => {
+            console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; aborting the scan`);
+            controller.abort();
+        }, this.pendingSweepDeadlineMs);
+        try {
+            await this.recoverPendingCalls('after periodic sweep', controller.signal);
+        } finally {
+            clearTimeout(deadline);
+            this.pendingSweepInFlight = false;
+        }
     }
 
     /** @returns whether the row actually took the write. */
