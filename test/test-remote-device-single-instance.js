@@ -333,17 +333,18 @@ async function runTests() {
     owner = false;
     if (hasSweep) await channel.sweepPendingCalls();
     else await channel.recoverPendingCalls('after periodic sweep');
-    if (hasRetry && flushes > 0) {
-      await within((async () => { while (!retryError) await sleep(1); })(), 1_000, 'sweep flush did not re-enter updateCallResult');
-      assert.equal(attempts, 1);
-      assert.equal(retryError.code, 'REMOTE_DEVICE_OWNERSHIP_LOST');
-      assert.equal(channel.pendingResultRetries.has('call'), false);
-    } else if (hasRetry) {
-      assert.equal(attempts, 0);
-      assert.equal(channel.pendingResultRetries.has('call'), true);
-      const entry = channel.pendingResultRetries.get?.('call');
-      if (entry?.timer) clearTimeout(entry.timer);
-      channel.pendingResultRetries.delete('call');
+    if (hasRetry) {
+      try {
+        assert.equal(flushes, 0, 'a periodic sweep must not flush even for a stale owner');
+        assert.equal(attempts, 0);
+        assert.equal(retryError, undefined);
+        assert.equal(channel.pendingResultRetries.has('call'), true);
+        assert.equal(channel.pendingResultRetries.get('call').step, 0, 'the retry schedule must remain unchanged');
+      } finally {
+        const entry = channel.pendingResultRetries.get?.('call');
+        if (entry?.timer) clearTimeout(entry.timer);
+        channel.pendingResultRetries.delete('call');
+      }
     } else {
       assert.equal(attempts, 0);
       await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
@@ -413,7 +414,7 @@ async function runTests() {
         authContext: { serverOrigin: standIn.url, supabaseUrl: standIn.supabaseUrl ?? standIn.url },
       });
       const first = startDevice(env); devices.push(first);
-      assert.equal(await waitFor(first, () => /Device ready \(device/.test(first.output), 60_000), true, tail(first.output));
+      assert.equal(await waitFor(first, () => /Device ready \(device/.test(first.output) && STARTED.test(first.output), 60_000), true, tail(first.output));
       const infoBefore = standIn.requests.filter((request) => request.url === '/api/mcp-info').length;
       const second = startDevice(env); devices.push(second);
       await within(second.closed, 10_000, 'duplicate did not exit');
@@ -431,7 +432,7 @@ async function runTests() {
       await stopHard(first);
       assert.equal(await fs.stat(getDeviceInstanceLockPath(deviceConfigPath(testEnv.home))).then(() => true, () => false), true, 'hard crash unexpectedly removed the lock');
       const third = startDevice(env); devices.push(third);
-      assert.equal(await waitFor(third, () => /Device ready \(device/.test(third.output), 60_000), true, tail(third.output));
+      assert.equal(await waitFor(third, () => /Device ready \(device/.test(third.output) && STARTED.test(third.output), 60_000), true, tail(third.output));
       assert.match(third.output, STARTED);
       assert.match(third.output, /Session restored/);
       assert.equal(standIn.deviceFlowRequests, 0);
