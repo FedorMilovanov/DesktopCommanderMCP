@@ -23,7 +23,7 @@
  */
 import assert from 'assert';
 import { test } from 'node:test';
-import { execFileSync, spawnSync } from 'child_process';
+import { spawnSync } from 'child_process';
 import { resolveShellPath } from '../dist/utils/shell.js';
 import fs from 'fs';
 import os from 'os';
@@ -184,8 +184,12 @@ function loadsProfiles(shell) {
     console.log(`  ${shell}: execution-policy probe failed (${probe.reason}); its profile cases are skipped`);
     return false;
   }
+  if (!['RemoteSigned', 'Unrestricted', 'Bypass'].includes(probe.stdout)) {
+    console.log(`  ${shell}: execution policy is ${probe.stdout}, so profile scripts are refused here; its profile cases are skipped (the shell really has no profile aliases then)`);
+    return false;
+  }
   console.log(`  ${shell}: execution policy is ${probe.stdout}`);
-  return ['RemoteSigned', 'Unrestricted', 'Bypass'].includes(probe.stdout);
+  return true;
 }
 
 /** Where `shell` looks for the current user's profile, in this test home */
@@ -205,11 +209,7 @@ export default async function runTests(t) {
     skip('test-powershell-profile.js writes PowerShell profiles into the home; run it through the runner: node test/run-all-tests.js test-powershell-profile.js');
     return true;
   }
-  const shells = installedPowerShells().filter((shell) => {
-    if (loadsProfiles(shell)) return true;
-    console.log(`  ${shell}: execution policy refuses profile scripts here, its profile cases are skipped (the shell really has no profile aliases then)`);
-    return false;
-  });
+  const shells = installedPowerShells().filter((shell) => loadsProfiles(shell));
   if (shells.length === 0) {
     skip('PowerShell profile: no installed shell loads profiles under this host\'s execution policies');
     return true;
