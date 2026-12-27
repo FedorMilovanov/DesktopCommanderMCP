@@ -150,6 +150,20 @@ const CASES = [
   },
 ];
 
+/**
+ * Whether `shell` loads a local profile script under this host's execution
+ * policy. A Restricted (or AllSigned, for an unsigned fixture) policy refuses
+ * the profile, so that shell genuinely has no profile aliases — exactly what
+ * the checker then reports. Such a shell can't show the profile cases here;
+ * on hosts where its policy allows local scripts (CI runners, pwsh's
+ * RemoteSigned default) they run in full.
+ */
+function loadsProfiles(shell) {
+  const policy = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', 'Get-ExecutionPolicy'],
+    { encoding: 'utf8', timeout: 30_000 }).trim();
+  return ['RemoteSigned', 'Unrestricted', 'Bypass'].includes(policy);
+}
+
 /** Where `shell` looks for the current user's profile, in this test home */
 function profilePath(shell) {
   // Windows PowerShell has no $PROFILE without the home's Documents folder
@@ -165,9 +179,13 @@ export default async function runTests(t) {
     skip('test-powershell-profile.js writes PowerShell profiles into the home; run it through the runner: node test/run-all-tests.js test-powershell-profile.js');
     return true;
   }
-  const shells = installedPowerShells();
+  const shells = installedPowerShells().filter((shell) => {
+    if (loadsProfiles(shell)) return true;
+    console.log(`  ${shell}: execution policy refuses profile scripts here, its profile cases are skipped (the shell really has no profile aliases then)`);
+    return false;
+  });
   if (shells.length === 0) {
-    skip('PowerShell profile: neither powershell nor pwsh is installed here');
+    skip('PowerShell profile: no installed shell loads profiles under this host\'s execution policies');
     return true;
   }
   const { commandManager } = await import('../dist/command-manager.js');
