@@ -158,17 +158,42 @@ const CASES = [
  * on hosts where its policy allows local scripts (CI runners, pwsh's
  * RemoteSigned default) they run in full.
  */
+/**
+ * Run one `-Command` in `shell` without throwing: spawn the resolved absolute
+ * program (a bare name depends on this child's PATH and PATHEXT, which a
+ * sanitized test environment may not provide) and report why it failed
+ * instead of raising. A shell whose policy probe cannot even start cannot be
+ * proven to load profiles, so the caller filters it out below rather than
+ * crashing the whole file; `profilePath` re-probes a shell that already
+ * passed, so a failure there is a genuine break and surfaces precisely.
+ */
+function probeShell(shell, command) {
+  const program = resolveShellPath(shell);
+  if (!program) return { ok: false, reason: `no executable resolved for ${shell}` };
+  const result = spawnSync(program, ['-NoProfile', '-NonInteractive', '-Command', command],
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  if (result.error) return { ok: false, reason: `could not start (${result.error.code ?? result.error.message})` };
+  if (result.status !== 0) return { ok: false, reason: `exited with code ${result.status}` };
+  return { ok: true, stdout: (result.stdout ?? '').trim() };
+}
+
 function loadsProfiles(shell) {
-  const policy = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', 'Get-ExecutionPolicy'],
-    { encoding: 'utf8', timeout: 30_000 }).trim();
-  return ['RemoteSigned', 'Unrestricted', 'Bypass'].includes(policy);
+  const probe = probeShell(shell, 'Get-ExecutionPolicy');
+  if (!probe.ok) {
+    console.log(`  ${shell}: execution-policy probe failed (${probe.reason}); its profile cases are skipped`);
+    return false;
+  }
+  console.log(`  ${shell}: execution policy is ${probe.stdout}`);
+  return ['RemoteSigned', 'Unrestricted', 'Bypass'].includes(probe.stdout);
 }
 
 /** Where `shell` looks for the current user's profile, in this test home */
 function profilePath(shell) {
   // Windows PowerShell has no $PROFILE without the home's Documents folder
   fs.mkdirSync(path.join(os.homedir(), 'Documents'), { recursive: true });
-  const found = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', '$PROFILE.CurrentUserCurrentHost'], { encoding: 'utf8' }).trim();
+  const probe = probeShell(shell, '$PROFILE.CurrentUserCurrentHost');
+  if (!probe.ok) throw new Error(`${shell}'s profile path probe failed: ${probe.reason}`);
+  const found = probe.stdout;
   assert.ok(found.startsWith(os.homedir() + path.sep), `${shell}'s profile is in the test home: ${found}`);
   return found;
 }
