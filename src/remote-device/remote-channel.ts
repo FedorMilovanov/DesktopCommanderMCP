@@ -145,12 +145,14 @@ const SOCKET_SETTLE_POLL_MS = 20;
 const PENDING_RECOVERY_BATCH_SIZE = 100;
 // Delayed result-write retries after an ambiguous outcome: a network
 // partition can outlast the immediate retry, and the completed tool's result
-// is already computed — compare-and-set rewrites 30 s and then ~4 min later
-// rescue it instead of leaving the caller to wait out the call timeout.
-// Bounded to these two steps; a reconnect never re-drives this device's own
-// `executing` rows, so if both steps fail the backend sweep owns the row.
+// is already computed — compare-and-set rewrites 30 s, ~4 min and ~15 min
+// later rescue it instead of leaving the caller to wait out the call timeout.
+// Bounded to these three steps; a reconnect never re-drives this device's own
+// `executing` rows, so if every step fails the backend sweep owns the row.
+// A reconnect flushes pending retries immediately (see flushPendingResultRetries).
 const RESULT_WRITE_RETRY_DELAY_MS = 30_000;
 const RESULT_WRITE_RETRY_SECOND_DELAY_MS = 240_000;
+const RESULT_WRITE_RETRY_THIRD_DELAY_MS = 900_000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -268,9 +270,17 @@ export class RemoteChannel {
     private sessionLost = false;
     private handlingSignedOut = false;
     /** Delays before the bounded delayed result-write retries; tests shorten them. */
-    private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS];
-    /** Call ids with a delayed result-write retry already scheduled. */
-    private pendingResultRetries = new Set<string>();
+    private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS, RESULT_WRITE_RETRY_THIRD_DELAY_MS];
+    /** Scheduled delayed result-write retries by call id, flushed early on reconnect. */
+    private pendingResultRetries = new Map<string, {
+        status: string;
+        result: unknown;
+        errorMessage: string | null;
+        expectedStatus?: string;
+        step: number;
+        generation: number;
+        timer: NodeJS.Timeout;
+    }>();
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -1161,6 +1171,9 @@ export class RemoteChannel {
      * which makes this safe against a doorbell arriving at the same time.
      */
     private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
+        // The transport is back: land any computed results still waiting out
+        // their delayed-retry timers now, before scanning for pending calls.
+        this.flushPendingResultRetries();
         if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
             return;
         }
@@ -1849,7 +1862,7 @@ export class RemoteChannel {
      * so it is idempotent even if an earlier attempt had in fact committed.
      * Bounded by the step list (`resultWriteRetryDelaysMs`): `delayedRetry`
      * counts the delayed attempts already fired, and the series stops at the
-     * end of the list — a dead transport produces at most six PATCHes total.
+     * end of the list — a dead transport produces at most eight PATCHes total.
      * A step is dropped silently if the channel is shutting down, signed out,
      * or on a new auth generation by the time it fires — the backend
      * reconciliation owns the row from there. Deterministic rejections never
@@ -1867,18 +1880,45 @@ export class RemoteChannel {
         if (step >= this.resultWriteRetryDelaysMs.length) return;
         if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
         if (this.pendingResultRetries.has(callId)) return;
-        this.pendingResultRetries.add(callId);
-        const generation = this.authGeneration;
-        const timer = setTimeout(() => {
-            this.pendingResultRetries.delete(callId);
-            if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
-            if (generation !== this.authGeneration) return;
-            void this.updateCallResult(callId, status, result, errorMessage, {
-                expectedStatus: options?.expectedStatus ?? 'executing',
-                delayedRetry: step + 1,
-            }).catch(() => {});
-        }, this.resultWriteRetryDelaysMs[step]);
-        timer.unref?.();
+        const entry = {
+            status,
+            result,
+            errorMessage,
+            expectedStatus: options?.expectedStatus,
+            step,
+            generation: this.authGeneration,
+            timer: undefined as unknown as NodeJS.Timeout,
+        };
+        entry.timer = setTimeout(() => this.firePendingResultRetry(callId), this.resultWriteRetryDelaysMs[step]);
+        entry.timer.unref?.();
+        this.pendingResultRetries.set(callId, entry);
+    }
+
+    /** Fire one scheduled delayed retry now (timer expiry or reconnect flush). */
+    private firePendingResultRetry(callId: string): void {
+        const entry = this.pendingResultRetries.get(callId);
+        if (!entry) return;
+        this.pendingResultRetries.delete(callId);
+        clearTimeout(entry.timer);
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (entry.generation !== this.authGeneration) return;
+        void this.updateCallResult(callId, entry.status, entry.result, entry.errorMessage, {
+            expectedStatus: entry.expectedStatus ?? 'executing',
+            delayedRetry: entry.step + 1,
+        }).catch(() => {});
+    }
+
+    /**
+     * Fire every pending delayed result-write retry immediately. Called when
+     * recovery starts (reconnect/startup): the transport just came back, so
+     * computed results should not wait out their remaining retry delays.
+     * Guards in the fire path still drop entries the channel can no longer
+     * write for; an empty map is the common case and costs nothing.
+     */
+    private flushPendingResultRetries(): void {
+        for (const callId of [...this.pendingResultRetries.keys()]) {
+            this.firePendingResultRetry(callId);
+        }
     }
 
     /**

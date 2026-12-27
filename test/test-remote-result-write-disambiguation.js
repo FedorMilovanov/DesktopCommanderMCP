@@ -383,24 +383,24 @@ async function runTests() {
   }
 
   {
-    // A permanently dead transport: both delayed retries also fail and must
-    // not reschedule themselves — the series stays bounded at six PATCHes
-    // (initial + immediate retry, then two delayed attempts each with their
-    // own immediate retry).
+    // A permanently dead transport: every delayed retry also fails and none
+    // reschedules itself — the series stays bounded at eight PATCHes
+    // (initial + immediate retry, then three delayed attempts each with
+    // their own immediate retry).
     const rows = [completedRow('delayed-retry-bounded')];
     const client = makeClient({
       rows,
       onUpdate: () => { throw new TypeError('fetch failed'); },
     });
     const rc = makeRemoteChannel(client);
-    rc.resultWriteRetryDelaysMs = [25, 40];
+    rc.resultWriteRetryDelaysMs = [25, 40, 60];
 
     assert.equal(await rc.updateCallResult('delayed-retry-bounded', 'completed', { ok: true }), 'unknown');
-    await sleep(600);
-    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 6,
-      'initial + immediate retry + two delayed attempts with their immediate retries');
+    await sleep(900);
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 8,
+      'initial + immediate retry + three delayed attempts with their immediate retries');
     await sleep(300);
-    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 6,
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 8,
       'no delayed retry may ever reschedule itself');
     assert.equal(rows[0].status, 'executing');
   }
@@ -449,6 +449,34 @@ async function runTests() {
     assert.deepEqual(rows[0].result, { ok: true });
     const updates = client.calls.filter((call) => call.mode === 'update');
     assert.equal(updates.length, 5, 'initial pair + first delayed pair + second delayed attempt');
+  }
+
+  {
+    // Reconnect before the delayed retry's timer fires: recovery flushes the
+    // pending retry immediately instead of letting the caller wait out the
+    // remaining delay (in production, minutes). The flush is a compare-and-set
+    // carrying the identical payload, exactly like the timed fire.
+    const rows = [completedRow('delayed-retry-flush')];
+    const client = makeClient({
+      rows,
+      onUpdate: (payload, filters, attempt) => {
+        if (attempt <= 2) throw new TypeError('fetch failed');
+        assert.equal(filters.status, 'executing', 'the flushed retry must be a compare-and-set');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const rc = makeRemoteChannel(client);
+    rc.resultWriteRetryDelaysMs = [60_000, 240_000, 900_000];
+
+    assert.equal(await rc.updateCallResult('delayed-retry-flush', 'completed', { ok: true }), 'unknown');
+    assert.equal(rows[0].status, 'executing');
+    rc.flushPendingResultRetries();
+    await sleep(150);
+    assert.equal(rows[0].status, 'completed', 'the flush must land the result without waiting for the timer');
+    assert.deepEqual(rows[0].result, { ok: true });
+    const updates = client.calls.filter((call) => call.mode === 'update');
+    assert.equal(updates.length, 3, 'initial pair + one flushed retry');
+    assert.equal(rc.pendingResultRetries.size, 0, 'the flushed entry is consumed');
   }
 
   console.log('✅ Remote result-write disambiguation tests passed');
