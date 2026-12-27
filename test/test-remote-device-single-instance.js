@@ -225,6 +225,159 @@ async function runTests() {
     assert.equal(accesses, 0);
   }));
 
+  results.push(await test('reconnect recovery fences scheduled result retries when present and never touches the database after ownership loss', async () => {
+    const channel = new RemoteChannel();
+    let owner = true;
+    let accesses = 0;
+    let attempts = 0;
+    let retryError;
+    channel.client = { from() { accesses++; throw new Error('unexpected database access'); } };
+    channel.deviceId = 'shared-device';
+    channel.setOwnershipGuard(async () => owner);
+    const original = channel.updateCallResult.bind(channel);
+    channel.updateCallResult = async (...args) => {
+      attempts++;
+      try { return await original(...args); } catch (error) { retryError = error; throw error; }
+    };
+    // RC #9 supplies these methods; standalone #11 still tests the reconnect
+    // guard, while a combined checkout exercises the actual retry entrypoint.
+    const hasScheduledRetries = typeof channel.scheduleDelayedResultRetry === 'function' && typeof channel.flushPendingResultRetries === 'function';
+    if (hasScheduledRetries) {
+      channel.resultWriteRetryDelaysMs = [60_000, 120_000, 180_000];
+      channel.scheduleDelayedResultRetry('call', 'completed', { content: [] }, null);
+      assert.equal(channel.pendingResultRetries.has('call'), true);
+    }
+    owner = false;
+    await channel.recoverPendingCalls('after reconnect');
+    if (hasScheduledRetries) {
+      await within((async () => { while (!retryError) await sleep(1); })(), 1_000, 'reconnect did not re-enter updateCallResult');
+      assert.equal(attempts, 1);
+      assert.equal(retryError.code, 'REMOTE_DEVICE_OWNERSHIP_LOST');
+      assert.equal(channel.pendingResultRetries.has('call'), false);
+    } else {
+      assert.equal(attempts, 0);
+      await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    }
+    // #10's periodic path shares recovery; it must not query or claim for a
+    // stale owner either. Standalone #11 has no sweep method.
+    if (typeof channel.sweepPendingCalls === 'function') {
+      channel.channelReady = true;
+      await channel.sweepPendingCalls();
+      assert.equal(channel.pendingSweepInFlight, false);
+    }
+    assert.equal(accesses, 0);
+  }));
+
+  results.push(await test('a delayed result retry cannot write after ownership loss before its timer fires', async () => {
+    const channel = new RemoteChannel();
+    let owner = true;
+    let accesses = 0;
+    let attempts = 0;
+    let retryError;
+    channel.client = { from() { accesses++; throw new Error('unexpected database access'); } };
+    channel.setOwnershipGuard(async () => owner);
+    const original = channel.updateCallResult.bind(channel);
+    channel.updateCallResult = async (...args) => {
+      attempts++;
+      try { return await original(...args); } catch (error) { retryError = error; throw error; }
+    };
+    if (typeof channel.scheduleDelayedResultRetry === 'function') {
+      channel.resultWriteRetryDelaysMs = [25, 100, 200];
+      channel.scheduleDelayedResultRetry('call', 'completed', { content: [] }, null);
+      assert.equal(channel.pendingResultRetries.has('call'), true);
+      owner = false;
+      await within((async () => { while (!retryError) await sleep(1); })(), 1_000, 'timer did not re-enter updateCallResult');
+      assert.equal(attempts, 1);
+      assert.equal(retryError.code, 'REMOTE_DEVICE_OWNERSHIP_LOST');
+      assert.equal(channel.pendingResultRetries.has('call'), false);
+    } else {
+      owner = false;
+      await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    }
+    assert.equal(accesses, 0);
+  }));
+
+  results.push(await test('a periodic sweep cannot write a queued retry after ownership loss', async () => {
+    const channel = new RemoteChannel();
+    let owner = true;
+    let accesses = 0;
+    let attempts = 0;
+    let flushes = 0;
+    let retryError;
+    channel.client = { from() { accesses++; throw new Error('unexpected database access'); } };
+    channel.deviceId = 'shared-device';
+    channel.channelReady = true;
+    channel.setOwnershipGuard(async () => owner);
+    const original = channel.updateCallResult.bind(channel);
+    channel.updateCallResult = async (...args) => {
+      attempts++;
+      try { return await original(...args); } catch (error) { retryError = error; throw error; }
+    };
+    const hasSweep = typeof channel.sweepPendingCalls === 'function';
+    const hasRetry = typeof channel.scheduleDelayedResultRetry === 'function' && typeof channel.flushPendingResultRetries === 'function';
+    if (hasRetry) {
+      const flush = channel.flushPendingResultRetries.bind(channel);
+      channel.flushPendingResultRetries = () => { flushes++; return flush(); };
+      channel.resultWriteRetryDelaysMs = [60_000, 120_000, 180_000];
+      channel.scheduleDelayedResultRetry('call', 'completed', { content: [] }, null);
+      assert.equal(channel.pendingResultRetries.has('call'), true);
+    }
+    owner = false;
+    if (hasSweep) await channel.sweepPendingCalls();
+    else await channel.recoverPendingCalls('after periodic sweep');
+    if (hasRetry && flushes > 0) {
+      await within((async () => { while (!retryError) await sleep(1); })(), 1_000, 'sweep flush did not re-enter updateCallResult');
+      assert.equal(attempts, 1);
+      assert.equal(retryError.code, 'REMOTE_DEVICE_OWNERSHIP_LOST');
+      assert.equal(channel.pendingResultRetries.has('call'), false);
+    } else if (hasRetry) {
+      assert.equal(attempts, 0);
+      assert.equal(channel.pendingResultRetries.has('call'), true);
+      const entry = channel.pendingResultRetries.get?.('call');
+      if (entry?.timer) clearTimeout(entry.timer);
+      channel.pendingResultRetries.delete('call');
+    } else {
+      assert.equal(attempts, 0);
+      await assert.rejects(channel.updateCallResult('call', 'completed', { content: [] }), { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    }
+    if (hasSweep) assert.equal(channel.pendingSweepInFlight, false);
+    assert.equal(accesses, 0);
+  }));
+
+  results.push(await test('ownership loss while an abortable periodic sweep awaits its query prevents dispatch', async () => {
+    const channel = new RemoteChannel();
+    let owner = true;
+    let queries = 0;
+    let dispatches = 0;
+    let resolveQuery;
+    let queryStarted;
+    let scanSignal;
+    const started = new Promise((resolve) => { queryStarted = resolve; });
+    const result = new Promise((resolve) => { resolveQuery = resolve; });
+    const query = {
+      select() { return this; }, eq() { return this; }, gt() { return this; }, order() { return this; }, limit() { return this; },
+      abortSignal(signal) { scanSignal = signal; return this; },
+      then(resolve, reject) { queryStarted(); return result.then(resolve, reject); },
+    };
+    channel.client = { from() { queries++; return query; } };
+    channel.deviceId = 'shared-device';
+    channel.channelReady = true;
+    channel.setOwnershipGuard(async () => owner);
+    channel.onDoorbell = async () => { dispatches++; };
+    const hasSweep = typeof channel.sweepPendingCalls === 'function';
+    const scan = hasSweep ? channel.sweepPendingCalls() : channel.recoverPendingCalls('test');
+    await within(started, 1_000, 'pending query did not start');
+    owner = false;
+    resolveQuery({ data: [{ id: 'call', device_id: 'shared-device' }], error: null });
+    await scan;
+    assert.equal(queries, 1);
+    assert.equal(dispatches, 0);
+    if (hasSweep) {
+      assert.equal(scanSignal instanceof AbortSignal, true);
+      assert.equal(channel.pendingSweepInFlight, false);
+    }
+  }));
+
   results.push(await test('SIGNED_OUT remains re-entrant safe while ownership lookup is pending', async () => {
     const channel = new RemoteChannel();
     let checks = 0;

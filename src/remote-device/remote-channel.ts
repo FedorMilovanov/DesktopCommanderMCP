@@ -1152,9 +1152,10 @@ export class RemoteChannel {
      * which makes this safe against a doorbell arriving at the same time.
      */
     private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
-        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls() || (this.ownershipGuard && !(await this.ownsInstance()))) {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
             return;
         }
+        if (this.ownershipGuard && !(await this.ownsInstance())) return;
 
         const { data: pending, error } = await this.client
             .from('mcp_remote_calls')
@@ -1182,9 +1183,10 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.canRecoverPendingCalls() || (this.ownershipGuard && !(await this.ownsInstance()))) {
+            if (!this.canRecoverPendingCalls()) {
                 break;
             }
+            if (this.ownershipGuard && !(await this.ownsInstance())) break;
             observeTransport({
                 stage: 'call_recovery_started',
                 operation: 'recovery_scan',
