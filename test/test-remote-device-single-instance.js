@@ -248,7 +248,15 @@ async function runTests() {
       assert.equal(channel.pendingResultRetries.has('call'), true);
     }
     owner = false;
-    await channel.recoverPendingCalls('after reconnect');
+    const recover = channel.recoverPendingCalls.bind(channel);
+    let recoveryPromise;
+    channel.recoverPendingCalls = (...args) => { recoveryPromise = recover(...args); return recoveryPromise; };
+    if (typeof channel.recoverAfterMqttChange === 'function') {
+      channel.recoverAfterMqttChange('after MQTT connected');
+      await recoveryPromise;
+    } else {
+      await channel.recoverPendingCalls('after reconnect');
+    }
     if (hasScheduledRetries) {
       await within((async () => { while (!retryError) await sleep(1); })(), 1_000, 'reconnect did not re-enter updateCallResult');
       assert.equal(attempts, 1);
