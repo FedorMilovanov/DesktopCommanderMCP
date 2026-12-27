@@ -49,5 +49,7 @@ jobs:
         run: node test/test-remote-stale-executing-recovery.js
       - name: Result-write disambiguation regressions
         run: node test/test-remote-result-write-disambiguation.js
+      - name: Sweep retry schedule regression
+        run: node test/test-remote-sweep-no-retry-flush.js
       - name: Tool call telemetry regressions
         run: node test/test-transport-tool-call-telemetry.js

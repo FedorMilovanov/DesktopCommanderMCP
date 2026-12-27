@@ -23,7 +23,8 @@
  */
 import assert from 'assert';
 import { test } from 'node:test';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
+import { resolveShellPath } from '../dist/utils/shell.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';

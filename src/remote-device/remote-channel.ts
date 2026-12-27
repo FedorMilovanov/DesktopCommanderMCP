@@ -930,6 +930,9 @@ export class RemoteChannel {
     }
 
     private recoverAfterMqttChange(reason: string): void {
+        // A genuine reconnect flushes computed results; periodic sweeps must
+        // preserve each delayed retry's backoff schedule.
+        this.flushPendingResultRetries();
         this.recoverPendingCalls(reason).catch((error: any) => {
             console.error(`[DEBUG] Pending call recovery failed (${reason}):`, error?.message);
         });
@@ -1009,6 +1012,7 @@ export class RemoteChannel {
         // Broadcast is only a wake-up signal; mcp_remote_calls is the durable
         // queue. Drain calls whose doorbell was missed while disconnected. Each
         // row still goes through the atomic pending -> executing claim.
+        this.flushPendingResultRetries();
         this.recoverPendingCalls().catch((error: any) => {
             console.error('[DEBUG] Pending call recovery failed:', error?.message);
         });
@@ -1199,10 +1203,6 @@ export class RemoteChannel {
      * which makes this safe against a doorbell arriving at the same time.
      */
     private async recoverPendingCalls(reason = 'after reconnect', signal?: AbortSignal): Promise<void> {
-        // The transport is back: land any computed results still waiting out
-        // their delayed-retry timers now, before scanning for pending calls.
-        // (Fenced below: PR #11 ownership guard gates the recovery scan itself.)
-        this.flushPendingResultRetries();
         if (!this.client || !this.deviceId || !this.canRecoverPendingCalls() || (this.ownershipGuard && !(await this.ownsInstance()))) {
             return;
         }
