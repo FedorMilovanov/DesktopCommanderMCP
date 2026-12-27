@@ -314,22 +314,20 @@ export class TerminalManager {
 
       // Decode each pipe separately so a UTF-8 character can span multiple chunks.
       childProcess.stdout.setEncoding('utf8').on('data', (text: string) => {
-        const now = Date.now();
+        // Keep buffering output for later read_process_output calls, but stop
+        // all start_process wait/timing work once its initial result is resolved.
+        this.recordOutput(session, 'stdout', text);
+        if (resolved) return;
 
+        const now = Date.now();
         if (!firstOutputTime) firstOutputTime = now;
         lastOutputTime = now;
 
-        // `output` only feeds the wait-phase result, so stop growing it once
-        // resolved and keep only a bounded tail.
-        if (!resolved) {
-          output += text;
-          if (output.length > MAX_WAIT_OUTPUT_CHARS) {
-            output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
-          }
+        output += text;
+        if (output.length > MAX_WAIT_OUTPUT_CHARS) {
+          output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
         }
-        this.recordOutput(session, 'stdout', text);
 
-        // Record output event if collecting timing
         if (collectTiming) {
           outputEvents.push({
             timestamp: now,
@@ -340,7 +338,7 @@ export class TerminalManager {
           });
         }
 
-        // Immediate check for a prompt
+        // Immediate prompt detection only applies while start_process is waiting.
         if (waitingForInput()) {
           exitReason = 'early_exit_quick_pattern';
 
@@ -355,22 +353,21 @@ export class TerminalManager {
           });
         }
       });
-
       childProcess.stderr.setEncoding('utf8').on('data', (text: string) => {
-        const now = Date.now();
+        // Preserve stderr for later reads without extending the completed wait's
+        // timing/event collection or running additional state detection.
+        this.recordOutput(session, 'stderr', text);
+        if (resolved) return;
 
+        const now = Date.now();
         if (!firstOutputTime) firstOutputTime = now;
         lastOutputTime = now;
 
-        if (!resolved) {
-          output += text;
-          if (output.length > MAX_WAIT_OUTPUT_CHARS) {
-            output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
-          }
+        output += text;
+        if (output.length > MAX_WAIT_OUTPUT_CHARS) {
+          output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
         }
-        this.recordOutput(session, 'stderr', text);
 
-        // Record output event if collecting timing
         if (collectTiming) {
           outputEvents.push({
             timestamp: now,
@@ -381,7 +378,6 @@ export class TerminalManager {
           });
         }
       });
-
       // Periodic comprehensive check every 100ms
       periodicCheck = setInterval(() => {
         if (waitingForInput()) {

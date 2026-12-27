@@ -23,7 +23,8 @@
  */
 import assert from 'assert';
 import { test } from 'node:test';
-import { execFileSync } from 'child_process';
+import { spawnSync } from 'child_process';
+import { resolveShellPath } from '../dist/utils/shell.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -150,11 +151,54 @@ const CASES = [
   },
 ];
 
+/**
+ * Whether `shell` loads a local profile script under this host's execution
+ * policy. A Restricted (or AllSigned, for an unsigned fixture) policy refuses
+ * the profile, so that shell genuinely has no profile aliases — exactly what
+ * the checker then reports. Such a shell can't show the profile cases here;
+ * on hosts where its policy allows local scripts (CI runners, pwsh's
+ * RemoteSigned default) they run in full.
+ */
+/**
+ * Run one `-Command` in `shell` without throwing: spawn the resolved absolute
+ * program (a bare name depends on this child's PATH and PATHEXT, which a
+ * sanitized test environment may not provide) and report why it failed
+ * instead of raising. A shell whose policy probe cannot even start cannot be
+ * proven to load profiles, so the caller filters it out below rather than
+ * crashing the whole file; `profilePath` re-probes a shell that already
+ * passed, so a failure there is a genuine break and surfaces precisely.
+ */
+function probeShell(shell, command) {
+  const program = resolveShellPath(shell);
+  if (!program) return { ok: false, reason: `no executable resolved for ${shell}` };
+  const result = spawnSync(program, ['-NoProfile', '-NonInteractive', '-Command', command],
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  if (result.error) return { ok: false, reason: `could not start (${result.error.code ?? result.error.message})` };
+  if (result.status !== 0) return { ok: false, reason: `exited with code ${result.status}` };
+  return { ok: true, stdout: (result.stdout ?? '').trim() };
+}
+
+function loadsProfiles(shell) {
+  const probe = probeShell(shell, 'Get-ExecutionPolicy');
+  if (!probe.ok) {
+    console.log(`  ${shell}: execution-policy probe failed (${probe.reason}); its profile cases are skipped`);
+    return false;
+  }
+  if (!['RemoteSigned', 'Unrestricted', 'Bypass'].includes(probe.stdout)) {
+    console.log(`  ${shell}: execution policy is ${probe.stdout}, so profile scripts are refused here; its profile cases are skipped (the shell really has no profile aliases then)`);
+    return false;
+  }
+  console.log(`  ${shell}: execution policy is ${probe.stdout}`);
+  return true;
+}
+
 /** Where `shell` looks for the current user's profile, in this test home */
 function profilePath(shell) {
   // Windows PowerShell has no $PROFILE without the home's Documents folder
   fs.mkdirSync(path.join(os.homedir(), 'Documents'), { recursive: true });
-  const found = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', '$PROFILE.CurrentUserCurrentHost'], { encoding: 'utf8' }).trim();
+  const probe = probeShell(shell, '$PROFILE.CurrentUserCurrentHost');
+  if (!probe.ok) throw new Error(`${shell}'s profile path probe failed: ${probe.reason}`);
+  const found = probe.stdout;
   assert.ok(found.startsWith(os.homedir() + path.sep), `${shell}'s profile is in the test home: ${found}`);
   return found;
 }
@@ -165,9 +209,9 @@ export default async function runTests(t) {
     skip('test-powershell-profile.js writes PowerShell profiles into the home; run it through the runner: node test/run-all-tests.js test-powershell-profile.js');
     return true;
   }
-  const shells = installedPowerShells();
+  const shells = installedPowerShells().filter((shell) => loadsProfiles(shell));
   if (shells.length === 0) {
-    skip('PowerShell profile: neither powershell nor pwsh is installed here');
+    skip('PowerShell profile: no installed shell loads profiles under this host\'s execution policies');
     return true;
   }
   const { commandManager } = await import('../dist/command-manager.js');

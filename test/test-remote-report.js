@@ -378,6 +378,11 @@ async function runTests() {
         await test('the user name is not in the zip', () => {
             const user = os.userInfo().username;
             if (user.length < 3) return skip('the user name is under 3 characters, which redact() leaves alone');
+            // An account literally named "user" collides with the "<user>"
+            // placeholder and with field names like user_id, so absence
+            // cannot be asserted hermetically there; masking itself is proven
+            // by test-redact.js. Everywhere else this runs in full.
+            if (user.toLowerCase() === 'user') return skip('the account name is "user": the placeholder and field names make absence unassertable');
             assert(zip, 'no zip to check');
             assert(!everything.toLowerCase().includes(user.toLowerCase()), 'the user name is in the zip');
         });
