@@ -229,7 +229,13 @@ export class MCPDevice {
         this.deviceId = undefined;
         this.isShuttingDown = false;
         this.configPath = getRemoteDeviceConfigPath();
-        this.remoteChannel = new RemoteChannel({ serverUrl: this.baseServerUrl });
+        this.remoteChannel = new RemoteChannel(
+            { serverUrl: this.baseServerUrl },
+            // Computed results whose writes are awaiting delayed retry must
+            // survive this process (crash/reboot/update) — see the journal in
+            // RemoteChannel.persistPendingResultRetries.
+            path.join(path.dirname(this.configPath), 'pending-result-retries.json'),
+        );
         // Default ON. Off meant a full re-authorization on every start, and each
         // one mints a fresh GoTrue session that nothing ever revokes; the orphaned
         // refresh-token families get replayed, trip GoTrue's reuse detection, and

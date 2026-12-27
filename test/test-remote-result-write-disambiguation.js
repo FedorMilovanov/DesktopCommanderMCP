@@ -13,6 +13,9 @@
  */
 
 import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { RemoteChannel } from '../dist/remote-device/remote-channel.js';
 import { runIfMain } from './helpers/run-if-main.js';
 
@@ -75,8 +78,8 @@ function makeClient({ rows = [], onUpdate, staleSelects = 0 } = {}) {
   return { from, calls, state };
 }
 
-function makeRemoteChannel(client) {
-  const rc = new RemoteChannel();
+function makeRemoteChannel(client, journalPath) {
+  const rc = new RemoteChannel(undefined, journalPath);
   rc.client = client;
   rc._user = { id: 'user-1', email: 'tester@example.com' };
   rc.deviceId = DEVICE_ID;
@@ -477,6 +480,81 @@ async function runTests() {
     const updates = client.calls.filter((call) => call.mode === 'update');
     assert.equal(updates.length, 3, 'initial pair + one flushed retry');
     assert.equal(rc.pendingResultRetries.size, 0, 'the flushed entry is consumed');
+  }
+
+  {
+    // Process restart between scheduling and firing: the computed result
+    // must survive in the on-disk journal and be restored by the new
+    // instance — a lost ACK must never turn into a lost result just because
+    // the device process exited (crash, reboot, update) inside the retry
+    // window. Restoring must never re-execute the tool.
+    const journalPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dc-journal-')), 'pending.json');
+    const rows = [completedRow('restart-rescue')];
+    const deadClient = makeClient({ rows, onUpdate: () => { throw new TypeError('fetch failed'); } });
+    const before = makeRemoteChannel(deadClient, journalPath);
+    before.resultWriteRetryDelaysMs = [60_000, 240_000, 900_000];
+
+    assert.equal(await before.updateCallResult('restart-rescue', 'completed', { ok: true }), 'unknown');
+    const journaled = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+    assert.equal(journaled.entries.length, 1, 'the pending retry must be journaled when scheduled');
+    assert.equal(journaled.entries[0].callId, 'restart-rescue');
+    assert.deepEqual(journaled.entries[0].result, { ok: true });
+    // Process death: timers and memory die with the process.
+    for (const entry of before.pendingResultRetries.values()) clearTimeout(entry.timer);
+
+    const liveClient = makeClient({
+      rows,
+      onUpdate: (payload, filters) => {
+        assert.equal(filters.status, 'executing', 'the restored write must be a compare-and-set');
+        return { error: null, count: 1, status: 204 };
+      },
+    });
+    const after = makeRemoteChannel(liveClient, journalPath);
+    let executions = 0;
+    after.onToolCall = () => { executions++; };
+    after.flushPendingResultRetries(); // startup: restore + flush
+    await sleep(200);
+    assert.equal(rows[0].status, 'completed', 'the restored retry must land the computed result after restart');
+    assert.deepEqual(rows[0].result, { ok: true });
+    assert.equal(executions, 0, 'restoring a result must never re-execute the tool');
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 0,
+      'a landed result must leave the journal');
+  }
+
+  {
+    // Corrupt journal at startup: log and move on — never crash, never block
+    // the channel, and ordinary writes keep working.
+    const journalPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dc-journal-')), 'pending.json');
+    fs.writeFileSync(journalPath, 'not json{');
+    const rows = [completedRow('corrupt-journal')];
+    const client = makeClient({ rows, onUpdate: () => ({ error: null, count: 1, status: 204 }) });
+    const rc = makeRemoteChannel(client, journalPath);
+    rc.flushPendingResultRetries();
+    assert.equal(await rc.updateCallResult('corrupt-journal', 'completed', { ok: true }), 'confirmed');
+    assert.equal(rows[0].status, 'completed');
+  }
+
+  {
+    // Ownership lost: a non-owner instance must not write restored entries,
+    // and the entries must stay journaled for the real owner.
+    const journalPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dc-journal-')), 'pending.json');
+    const rows = [completedRow('fenced-restore')];
+    const deadClient = makeClient({ rows, onUpdate: () => { throw new TypeError('fetch failed'); } });
+    const before = makeRemoteChannel(deadClient, journalPath);
+    before.resultWriteRetryDelaysMs = [60_000, 240_000, 900_000];
+    assert.equal(await before.updateCallResult('fenced-restore', 'completed', { ok: true }), 'unknown');
+    for (const entry of before.pendingResultRetries.values()) clearTimeout(entry.timer);
+
+    const liveClient = makeClient({ rows, onUpdate: () => ({ error: null, count: 1, status: 204 }) });
+    const after = makeRemoteChannel(liveClient, journalPath);
+    after.ownershipGuard = async () => false;
+    after.flushPendingResultRetries();
+    await sleep(200);
+    assert.equal(liveClient.calls.filter((call) => call.mode === 'update').length, 0,
+      'a non-owner must not PATCH restored results');
+    assert.equal(rows[0].status, 'executing');
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 1,
+      'fenced entries must stay journaled for the real owner');
   }
 
   console.log('✅ Remote result-write disambiguation tests passed');
