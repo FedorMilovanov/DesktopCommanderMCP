@@ -34,6 +34,10 @@ function request(kind, file) {
   return { name: 'read_file', arguments: { path: file, length: 1 } };
 }
 function phase(record, key) { if (!Number.isFinite(record[key])) record[key] = performance.now(); }
+function withDeadline(promise, ms = 15_000) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`lab deadline ${ms}ms`)), ms); })]).finally(() => clearTimeout(timer));
+}
 function waitUntil(fn, timeout = 8_000) {
   const deadline = performance.now() + timeout;
   return new Promise((resolve, reject) => {
@@ -50,14 +54,19 @@ async function connect(home, file) {
   const env = { ...process.env, HOME: home, USERPROFILE: home, DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1', DC_FLAG_URL: 'http://127.0.0.1:9/', DC_REMOTE_DEVICE: 'true', DC_LAB_RESOURCE_FILE: resource };
   const transport = serverTransport({ env, nodeArgs: ['--import', resourcePreloadPath()] });
   const client = new Client({ name: 'desktop-commander-client', version: '1.0.0' }, { capabilities: {} });
-  await client.connect(transport, { timeout: 30_000 });
-  await client.callTool({ name: 'list_sessions', arguments: {} }, undefined, { timeout: 10_000 });
-  if (file) await client.callTool(request('read', file), undefined, { timeout: 10_000 });
-  const integration = new DesktopCommanderIntegration();
-  integration.mcpClient = client; integration.isReady = true;
-  const monitor = new ResourceMonitor({ pid: () => transport.pid, file: resource });
-  monitor.start();
-  return { client, integration, transport, monitor };
+  try {
+    await client.connect(transport, { timeout: 30_000 });
+    await client.callTool({ name: 'list_sessions', arguments: {} }, undefined, { timeout: 10_000 });
+    if (file) await client.callTool(request('read', file), undefined, { timeout: 10_000 });
+    const integration = new DesktopCommanderIntegration();
+    integration.mcpClient = client; integration.isReady = true;
+    const monitor = new ResourceMonitor({ pid: () => transport.pid, file: resource });
+    monitor.start();
+    return { client, integration, transport, monitor };
+  } catch (error) {
+    await closeClient(client);
+    throw error;
+  }
 }
 
 function channelFor(table, records, integration, { fault, recordEvent = () => {} } = {}) {
@@ -111,68 +120,74 @@ function addRemote(table, records, { client, round, kind, file, id }) {
 
 async function runMatrix({ mode, scenario, clients, rounds, claimMs, persistMs, file, home, durationMs, intervalMs, independent }) {
   const connections = [];
-  if (mode === 'stdio' && independent) {
-    for (let i = 0; i < clients; i++) { const profile = path.join(home, `client-${i}`); fs.mkdirSync(profile); connections.push(await connect(profile, file)); }
-  } else connections.push(await connect(home, file));
+  try {
+    if (mode === 'stdio' && independent) {
+      for (let i = 0; i < clients; i++) { const profile = path.join(home, `client-${i}`); fs.mkdirSync(profile); connections.push(await connect(profile, file)); }
+    } else connections.push(await connect(home, file));
+  } catch (error) {
+    for (const item of connections) { item.monitor.stop(); await closeClient(item.client); }
+    throw error;
+  }
   const connection = connections[0];
   const records = new Map(), events = [];
   const table = makeTable({ claimMs, persistMs, record: (id, event) => { events.push({ id, event, time: performance.now() }); } });
   const queue = { max: 0, maxPending: 0, maxPendingRows: 0 };
   let queued = 0, pending = 0;
   const remote = channelFor(table, records, connection.integration, { recordEvent: (id, event) => { events.push({ id, event, time: performance.now() }); if (event === 'dispatch') queued--; } });
-  const start = performance.now();
-  const requests = [];
-  let completedRounds = 0;
-  for (let round = 0; durationMs ? performance.now() - start < durationMs : round < rounds; round++) {
-    if (scenario === 'recovery') {
-      const ids = [];
-      for (let client = 0; client < clients; client++) {
-        const id = `r${round}-c${client}`, kind = 'read';
-        addRemote(table, records, { client, round, kind, file, id }); ids.push(id); queued++; pending++;
-        queue.max = Math.max(queue.max, queued); queue.maxPending = Math.max(queue.maxPending, pending);
+  try {
+    const start = performance.now();
+    let completedRounds = 0;
+    for (let round = 0; durationMs ? performance.now() - start < durationMs : round < rounds; round++) {
+      if (scenario === 'recovery') {
+        const ids = [];
+        for (let client = 0; client < clients; client++) {
+          const id = `r${round}-c${client}`, kind = 'read';
+          addRemote(table, records, { client, round, kind, file, id }); ids.push(id); queued++; pending++;
+          queue.max = Math.max(queue.max, queued); queue.maxPending = Math.max(queue.maxPending, pending);
+        }
+        queue.maxPendingRows = Math.max(queue.maxPendingRows, [...table.rows.values()].filter(row => row.status === 'pending').length);
+        await withDeadline(remote.channel.recoverPendingCalls('lab recovery'));
+        await withDeadline(Promise.all(ids.map(id => remote.handlerPromises.get(id) ?? waitUntil(() => remote.handlerPromises.has(id)).then(() => remote.handlerPromises.get(id)))));
+        queued = 0; pending -= ids.length; completedRounds++;
+        if (intervalMs && (durationMs || round < rounds - 1)) await sleep(intervalMs);
+        continue;
       }
-      queue.maxPendingRows = Math.max(queue.maxPendingRows, [...table.rows.values()].filter(row => row.status === 'pending').length);
-      await remote.channel.recoverPendingCalls('lab recovery');
-      await Promise.all(ids.map(id => remote.handlerPromises.get(id) ?? waitUntil(() => remote.handlerPromises.has(id)).then(() => remote.handlerPromises.get(id))));
-      queued = 0; pending -= ids.length; completedRounds++;
+      const group = Array.from({ length: clients }, (_, client) => {
+        const kind = scenario === 'diagnostics' ? 'diagnostics' : scenario === 'mixed' && (client + round) % 4 === 0 ? 'diagnostics' : 'read';
+        const id = `r${round}-c${client}`;
+        const record = mode === 'remote' ? addRemote(table, records, { client, round, kind, file, id }) : { client, round, kind, id, enqueued: performance.now(), executionCount: 0 };
+        if (mode === 'stdio') records.set(id, record);
+        queued++; pending++; queue.max = Math.max(queue.max, queued); queue.maxPending = Math.max(queue.maxPending, pending);
+        return (async () => {
+          try {
+            if (mode === 'remote') {
+              await withDeadline(remote.channel.onDoorbell({ call_id: id, device_id: DEVICE, user_id: USER }, 'mqtt'));
+              const handler = remote.handlerPromises.get(id);
+              if (!handler) throw new Error('no dispatch');
+              await withDeadline(handler);
+            } else {
+              phase(record, 'dispatch'); queued--; phase(record, 'execution'); record.executionCount++;
+              const result = await (connections[client] ?? connection).client.callTool(request(kind, file), undefined, { timeout: 10_000 });
+              phase(record, 'executed'); phase(record, 'end');
+              const error = resultError(result);
+              if (error) throw new Error(error);
+            }
+          } catch (error) { record.error = String(error.message ?? error); phase(record, 'end'); }
+          finally { if (!Number.isFinite(record.dispatch)) queued--; pending--; }
+        })();
+      });
+      if (mode === 'remote') queue.maxPendingRows = Math.max(queue.maxPendingRows, [...table.rows.values()].filter(row => row.status === 'pending').length);
+      await Promise.all(group);
+      completedRounds++;
       if (intervalMs && (durationMs || round < rounds - 1)) await sleep(intervalMs);
-      continue;
     }
-    const group = Array.from({ length: clients }, (_, client) => {
-      const kind = scenario === 'diagnostics' ? 'diagnostics' : scenario === 'mixed' && (client + round) % 4 === 0 ? 'diagnostics' : 'read';
-      const id = `r${round}-c${client}`;
-      const record = mode === 'remote' ? addRemote(table, records, { client, round, kind, file, id }) : { client, round, kind, id, enqueued: performance.now(), executionCount: 1 };
-      if (mode === 'stdio') records.set(id, record);
-      queued++; pending++; queue.max = Math.max(queue.max, queued); queue.maxPending = Math.max(queue.maxPending, pending);
-      return (async () => {
-        try {
-          if (mode === 'remote') {
-            await remote.channel.onDoorbell({ call_id: id, device_id: DEVICE, user_id: USER }, 'mqtt');
-            const handler = remote.handlerPromises.get(id);
-            if (!handler) throw new Error('no dispatch');
-            await handler;
-          } else {
-            phase(record, 'dispatch'); queued--; phase(record, 'execution');
-            const result = await (connections[client] ?? connection).client.callTool(request(kind, file), undefined, { timeout: 10_000 });
-            phase(record, 'executed'); phase(record, 'end');
-            const error = resultError(result);
-            if (error) throw new Error(error);
-          }
-        } catch (error) { record.error = String(error.message ?? error); phase(record, 'end'); }
-        finally { if (!Number.isFinite(record.dispatch)) queued--; pending--; }
-      })();
-    });
-    if (mode === 'remote') queue.maxPendingRows = Math.max(queue.maxPendingRows, [...table.rows.values()].filter(row => row.status === 'pending').length);
-    requests.push(...group);
-    await Promise.all(group);
-    completedRounds++;
-    if (intervalMs && (durationMs || round < rounds - 1)) await sleep(intervalMs);
+    const wall = performance.now() - start;
+    const independentResources = independent ? connections.map(item => item.monitor.summary()) : null;
+    const summary = summarize([...records.values()], wall, independentResources?.[0] ?? connection.monitor.summary(), queue, { mode, scenario, clients, rounds: completedRounds, claimMs, persistMs, durationMs, intervalMs, independent: !!independent, independentResources, db: mode === 'remote' ? table.stats() : null });
+    return { summary, records: [...records.values()], events };
+  } finally {
+    for (const item of connections) { item.monitor.stop(); await closeClient(item.client); }
   }
-  const wall = performance.now() - start;
-  const independentResources = independent ? connections.map(item => item.monitor.summary()) : null;
-  const summary = summarize([...records.values()], wall, independentResources?.[0] ?? connection.monitor.summary(), queue, { mode, scenario, clients, rounds: completedRounds, claimMs, persistMs, durationMs, intervalMs, independent: !!independent, independentResources, db: mode === 'remote' ? table.stats() : null });
-  for (const item of connections) { item.monitor.stop(); await closeClient(item.client); }
-  return { summary, records: [...records.values()], events };
 }
 
 async function processCases({ client, file }) {

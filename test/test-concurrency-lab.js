@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { jain, percentile, procSnapshot, stats } from './concurrency/lab-metrics.js';
 import { DEVICE, deferred, makeTable } from './concurrency/lab-mock.js';
 import { run } from './concurrency/lab.js';
@@ -38,6 +45,41 @@ test('a held result response does not block another result write', async () => {
   assert.equal(table.get('b').status, 'completed');
   gate.resolve(); await a;
   assert.equal(table.get('a').status, 'completed');
+});
+
+test('evidence packager preserves gzip hashes and omits missing runs', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-packager-'));
+  try {
+    const input = path.join(root, 'input'), output = path.join(root, 'output');
+    fs.mkdirSync(input);
+    const source = path.join(input, 'dc-concurrency-matrix.json');
+    const raw = Buffer.from(JSON.stringify({ startedAt: 'test', matrix: [] }));
+    fs.writeFileSync(source, raw);
+    fs.writeFileSync(path.join(input, 'dc-concurrency-build.log'), 'build log\n');
+    fs.writeFileSync(path.join(input, 'dc-concurrency-full-tests.log'), 'full suite\n');
+    fs.mkdirSync(path.join(input, 'dc-concurrency-full-reports'));
+    fs.writeFileSync(path.join(input, 'dc-concurrency-full-reports', 'results.json'), JSON.stringify({ node: 'test', platform: 'linux', summary: { files: 1, passed: 1, failed: 0, skippedChecks: 1 }, files: [{ file: 'test.js', skipped: ['reason'] }] }));
+    fs.writeFileSync(path.join(input, 'dc-concurrency-windows.json'), JSON.stringify({ timestampUtc: 'test', os: 'Windows' }));
+    fs.writeFileSync(path.join(input, 'dc-concurrency-windows-result.json'), JSON.stringify({ issue: 1, signatureValid: true, exitCode: 0 }));
+    const script = fileURLToPath(new URL('./concurrency/package-evidence.js', import.meta.url));
+    const invoke = () => { const child = spawnSync(process.execPath, [script, '--input', input, '--out', output], { encoding: 'utf8' }); assert.equal(child.status, 0, child.stderr); };
+    invoke();
+    const summary = JSON.parse(fs.readFileSync(path.join(output, 'summary.json')));
+    const archive = fs.readFileSync(path.join(output, 'matrix.json.gz'));
+    const hash = data => createHash('sha256').update(data).digest('hex');
+    assert.deepEqual(gunzipSync(archive), raw);
+    assert.equal(summary.runs.matrix.rawSha256, hash(raw));
+    assert.equal(summary.runs.matrix.gzipSha256, hash(archive));
+    assert.equal(summary.extras.windows.bridge.signatureValid, true);
+    assert.equal(summary.extras['full-report'].summary.passed, 1);
+    assert.deepEqual(summary.extras['full-report'].skipped, [{ file: 'test.js', reason: 'reason' }]);
+    assert.ok(fs.existsSync(path.join(output, 'build.log.gz')));
+    assert.ok(fs.existsSync(path.join(output, 'full-tests.log.gz')));
+    fs.unlinkSync(source);
+    invoke();
+    assert.equal(fs.existsSync(path.join(output, 'matrix.json.gz')), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, 'summary.json'))).runs, {});
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('real stdio and remote claim/device/persistence smoke at 1 and 2 logical clients', async () => {
