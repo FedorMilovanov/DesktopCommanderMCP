@@ -101,6 +101,9 @@ function makeClient(rows) {
       order() {
         return builder;
       },
+      abortSignal() {
+        return builder;
+      },
       limit(value) {
         limitValue = value;
         return builder;
@@ -145,6 +148,15 @@ const baseRow = (id, overrides = {}) => ({
   created_at: iso(-5_000),
   timeout_at: iso(60_000),
   ...overrides,
+});
+
+let finished = false;
+// A test whose awaited promise never settles must fail loudly, not exit 0 silently.
+process.on('exit', (code) => {
+  if (!finished && code === 0) {
+    console.error('❌ pending-recovery test exited before completing');
+    process.exit(1);
+  }
 });
 
 async function runTests() {
@@ -240,6 +252,203 @@ async function runTests() {
     assert.equal(recoveryCalls, 1, 'a join that becomes ready must trigger one pending-call recovery scan');
   }
 
+  // Periodic sweep: a doorbell missed during a socket gap is recovered while
+  // the channel stays joined, without waiting for another reconnect.
+  {
+    const rows = [baseRow('missed-while-gap')];
+    const { rc, delivered, client } = makeRemoteChannel(rows);
+    await rc.sweepPendingCalls();
+    assert.deepEqual(delivered.map((payload) => payload.new.id), ['missed-while-gap'],
+      'periodic sweep must claim a live pending call without a reconnect');
+    assert.equal(rows[0].status, 'executing');
+
+    await rc.sweepPendingCalls();
+    assert.equal(delivered.length, 1, 'a second sweep must not deliver an already claimed call');
+    assert.equal(client.calls.filter((call) => call.mode === 'update').length, 1,
+      'the already-claimed call must not be claimed twice');
+  }
+
+  {
+    const rows = [baseRow('not-ready')];
+    const { rc, delivered, client } = makeRemoteChannel(rows);
+    rc.channelReady = false;
+    await rc.sweepPendingCalls();
+    assert.equal(delivered.length, 0, 'sweep must not run while the channel is not ready');
+    assert.equal(client.calls.length, 0, 'sweep must not query while the channel is not ready');
+    assert.equal(rows[0].status, 'pending');
+  }
+
+  {
+    const rows = [baseRow('overlap')];
+    const { rc, client } = makeRemoteChannel(rows);
+    await Promise.all([rc.sweepPendingCalls(), rc.sweepPendingCalls(), rc.sweepPendingCalls()]);
+    assert.equal(client.calls.filter((call) => call.mode === 'select').length, 1,
+      'overlapping sweep ticks must collapse into one scan');
+    assert.equal(rc.pendingSweepInFlight, false, 'the in-flight flag must clear after a scan');
+  }
+
+  {
+    const rc = new RemoteChannel();
+    rc.client = {};
+    rc.deviceId = DEVICE_ID;
+    rc.startPendingSweep();
+    const timer = rc.pendingSweepInterval;
+    assert(timer, 'sweep timer must start with the heartbeat');
+    rc.startPendingSweep();
+    assert.equal(rc.pendingSweepInterval, timer, 'starting the sweep twice must not create a second timer');
+    rc.stopPendingSweep();
+    assert.equal(rc.pendingSweepInterval, null, 'stopping the sweep must clear the timer');
+  }
+
+  // Each stop condition must suppress the sweep, not only the channel gate.
+  {
+    const rows = [baseRow('gated')];
+    const { rc, delivered, client } = makeRemoteChannel(rows);
+    const cases = [
+      ['shuttingDown', () => { rc.shuttingDown = true; }],
+      ['sessionLost', () => { rc.sessionLost = true; }],
+      ['handlingSignedOut', () => { rc.handlingSignedOut = true; }],
+      ['executor not alive', () => { rc.localExecutorProbe = () => false; }],
+    ];
+    for (const [label, apply] of cases) {
+      rc.shuttingDown = false; rc.sessionLost = false; rc.handlingSignedOut = false;
+      rc.localExecutorProbe = () => true;
+      apply();
+      await rc.sweepPendingCalls();
+      assert.equal(client.calls.length, 0, `sweep must not query when ${label}`);
+    }
+    assert.equal(delivered.length, 0);
+    assert.equal(rows[0].status, 'pending');
+  }
+
+  // stopHeartbeat is the shutdown path: it must clear the sweep timer too.
+  {
+    const rc = new RemoteChannel();
+    rc.client = {};
+    rc.deviceId = DEVICE_ID;
+    rc.startPendingSweep();
+    assert(rc.pendingSweepInterval, 'precondition: sweep timer running');
+    rc.stopHeartbeat();
+    assert.equal(rc.pendingSweepInterval, null, 'stopHeartbeat must clear the sweep timer');
+  }
+
+  // Controllable query: records the abort signal, resolves only when the test says so.
+  function controllableClient(rows, { honorAbort }) {
+    const state = { started: 0, signals: [], res: null, rej: null };
+    const chain = new Proxy({}, {
+      get: (_t, prop) => {
+        if (prop === 'then') return (res, rej) => { state.res = res; state.rej = rej; };
+        if (prop === 'abortSignal') return (signal) => {
+          state.signals.push(signal);
+          if (honorAbort) {
+            signal.addEventListener('abort', () => state.res && state.res({ data: null, error: { message: 'aborted' } }));
+          }
+          return chain;
+        };
+        return () => chain;
+      },
+    });
+    return { client: { from: () => { state.started++; return chain; } }, state };
+  }
+
+  // 1) Deadline cancels the request: the signal is aborted and the slot is released after it settles.
+  {
+    const rows = [baseRow('after-abort')];
+    const { rc, delivered } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: true });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 30;
+    const started = Date.now();
+    await rc.sweepPendingCalls();
+    assert(Date.now() - started < 2000, 'sweep must return at its deadline');
+    assert.equal(state.signals.length, 1, 'the scan must pass its abort signal to the request');
+    assert.equal(state.signals[0].aborted, true, 'the deadline must abort the request');
+    assert.equal(rc.pendingSweepInFlight, false, 'the slot is released once the aborted scan settles');
+    assert.equal(delivered.length, 0, 'an aborted scan must not claim or dispatch');
+
+    rc.client = makeClient(rows);
+    await rc.sweepPendingCalls();
+    assert.deepEqual(delivered.map((payload) => payload.new.id), ['after-abort'],
+      'a sweep after an aborted scan must still recover pending calls');
+  }
+
+  // 2) A request that ignores the abort must not accumulate: one scan at a time, ever.
+  {
+    const rows = [baseRow('no-pileup')];
+    const { rc } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    const first = rc.sweepPendingCalls();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    for (let tick = 0; tick < 3; tick++) {
+      await rc.sweepPendingCalls();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(state.started, 1, 'stalled scans must not pile up: exactly one request in flight');
+    // Release the stalled request so the test can finish.
+    state.res({ data: [], error: null });
+    await first;
+    assert.equal(rc.pendingSweepInFlight, false);
+  }
+
+  // 3) A late response after the deadline must not claim or dispatch.
+  {
+    const rows = [baseRow('late-response')];
+    const { rc, delivered } = makeRemoteChannel(rows);
+    const { client, state } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    const sweep = rc.sweepPendingCalls();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(state.signals[0].aborted, true, 'precondition: the deadline has passed');
+    state.res({ data: [{ id: 'late-response', device_id: DEVICE_ID }], error: null });
+    await sweep;
+    assert.equal(delivered.length, 0, 'a response arriving after the deadline must not dispatch');
+    assert.equal(rows[0].status, 'pending', 'and must not claim the row');
+  }
+
+  // 4) Abort mid-loop: once the deadline passes, no further claim may start.
+  {
+    const rows = [baseRow('first-claim'), baseRow('second-claim')];
+    const { rc } = makeRemoteChannel(rows);
+    const { client } = controllableClient(rows, { honorAbort: false });
+    rc.client = client;
+    rc.pendingSweepDeadlineMs = 20;
+    // Select returns both rows immediately; the first claim outlives the deadline.
+    client.from = () => {
+      const chain = new Proxy({}, {
+        get: (_t, prop) => {
+          if (prop === 'then') return (res) => res({ data: [{ id: 'first-claim', device_id: DEVICE_ID }, { id: 'second-claim', device_id: DEVICE_ID }], error: null });
+          if (prop === 'abortSignal') return () => chain;
+          return () => chain;
+        },
+      });
+      return chain;
+    };
+    const claimed = [];
+    rc.onDoorbell = async (payload) => {
+      claimed.push(payload.call_id);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    await rc.sweepPendingCalls();
+    assert.deepEqual(claimed, ['first-claim'],
+      'after the deadline the scan must not start the next claim');
+  }
+
+  // A sweep racing a doorbell for the same row must deliver it once.
+  {
+    const rows = [baseRow('raced', { metadata: {} })];
+    const { rc, delivered } = makeRemoteChannel(rows);
+    await Promise.all([
+      rc.sweepPendingCalls(),
+      rc.onDoorbell({ call_id: 'raced', device_id: DEVICE_ID }),
+    ]);
+    assert.equal(delivered.length, 1, 'a call claimed by a racing doorbell must not be delivered twice');
+    assert.equal(rows[0].status, 'executing');
+  }
+
+  finished = true;
   console.log('✅ Remote pending-call recovery tests passed');
 }
 

@@ -153,6 +153,11 @@ const PENDING_RECOVERY_BATCH_SIZE = 100;
 const RESULT_WRITE_RETRY_DELAY_MS = 30_000;
 const RESULT_WRITE_RETRY_SECOND_DELAY_MS = 240_000;
 const RESULT_WRITE_RETRY_THIRD_DELAY_MS = 900_000;
+/** Periodic scan for pending calls whose doorbell was missed while joined. The
+ * atomic pending->executing claim makes an overlapping scan harmless. */
+export const PENDING_SWEEP_INTERVAL_MS = 15 * 1000;
+/** Upper bound for one sweep. A hung query must not block later sweeps forever. */
+export const PENDING_SWEEP_DEADLINE_MS = 20 * 1000;
 const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
 const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
 const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
@@ -259,6 +264,8 @@ export class RemoteChannel {
      * before; MCPDevice installs the real probe.
      */
     private localExecutorProbe: () => boolean = () => true;
+    /** Optional profile ownership guard supplied by MCPDevice. Standalone channel users keep the old default. */
+    private ownershipGuard?: () => Promise<boolean>;
     /** Tokens from the last setSession / TOKEN_REFRESHED, for setOffline(). */
     private lastKnownSession: { access_token: string; refresh_token: string | null } | null = null;
     /** Notified when auth-js rotates the session; the device persists it. */
@@ -344,6 +351,9 @@ export class RemoteChannel {
     private heartbeatListenerRegistered = false;
     /** Our own fixed-cadence auth refresh timer — see TOKEN_REFRESH_INTERVAL_MS. */
     private tokenRefreshInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInterval: NodeJS.Timeout | null = null;
+    private pendingSweepInFlight = false;
+    private pendingSweepDeadlineMs = PENDING_SWEEP_DEADLINE_MS;
 
     private _user: User | null = null;
     get user(): User | null { return this._user; }
@@ -383,6 +393,16 @@ export class RemoteChannel {
      */
     setLocalExecutorProbe(probe: () => boolean) {
         this.localExecutorProbe = probe;
+    }
+
+    /** Fence shared device operations when a newer process owns this profile. */
+    setOwnershipGuard(guard: () => Promise<boolean>): void {
+        this.ownershipGuard = guard;
+    }
+
+    private async ownsInstance(): Promise<boolean> {
+        if (!this.ownershipGuard) return true;
+        try { return await this.ownershipGuard(); } catch { return false; }
     }
 
     /**
@@ -472,6 +492,10 @@ export class RemoteChannel {
     private async handleSignedOut(): Promise<void> {
         if (this.handlingSignedOut || this.sessionLost || this.shuttingDown) return;
         this.handlingSignedOut = true;
+        if (this.ownershipGuard && !(await this.ownsInstance())) {
+            this.handlingSignedOut = false;
+            return;
+        }
         this.authGeneration++;
         // A retry for the old session must not block MQTT startup if session recovery succeeds.
         this.cancelMqttRestart();
@@ -640,6 +664,7 @@ export class RemoteChannel {
 
     async registerDevice(capabilities: any, currentDeviceId: string | undefined, deviceName: string, onToolCall: (payload: any) => void): Promise<void> {
 
+        if (this.ownershipGuard && !(await this.ownsInstance())) return;
         console.debug('[DEBUG] RemoteChannel.registerDevice() called, deviceId:', currentDeviceId);
 
         let existingDevice = null;
@@ -650,12 +675,14 @@ export class RemoteChannel {
             console.debug('[DEBUG] Existing device found:', !!existingDevice);
         }
 
+        if (this.ownershipGuard && !(await this.ownsInstance())) return;
         if (existingDevice) {
             console.debug('[DEBUG] Registering device as offline until the channel proves otherwise');
             // The row may not claim reachability yet: dispatch picks its target
             // by `status`, so a row marked online before the channel is up hands
             // every call in that window to a device with no delivery path.
             // SUBSCRIBED writes 'online'.
+            if (this.ownershipGuard && !(await this.ownsInstance())) return;
             const { error: registrationError } = await this.updateDevice(existingDevice.id, {
                 status: 'offline',
                 last_seen: 'now',
@@ -672,6 +699,7 @@ export class RemoteChannel {
             if (registrationError) {
                 throw new Error(`Failed to register device: ${registrationError.message}`);
             }
+            if (this.ownershipGuard && !(await this.ownsInstance())) return;
 
             // Store parameters for channel recreation
             this.deviceId = existingDevice.id;
@@ -1170,15 +1198,16 @@ export class RemoteChannel {
      * The follow-up onDoorbell() call performs the existing conditional claim,
      * which makes this safe against a doorbell arriving at the same time.
      */
-    private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
+    private async recoverPendingCalls(reason = 'after reconnect', signal?: AbortSignal): Promise<void> {
         // The transport is back: land any computed results still waiting out
         // their delayed-retry timers now, before scanning for pending calls.
+        // (Fenced below: PR #11 ownership guard gates the recovery scan itself.)
         this.flushPendingResultRetries();
-        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls() || (this.ownershipGuard && !(await this.ownsInstance()))) {
             return;
         }
 
-        const { data: pending, error } = await this.client
+        let query = this.client
             .from('mcp_remote_calls')
             .select('id,device_id')
             .eq('device_id', this.deviceId)
@@ -1186,6 +1215,11 @@ export class RemoteChannel {
             .gt('timeout_at', 'now')
             .order('created_at', { ascending: true })
             .limit(PENDING_RECOVERY_BATCH_SIZE);
+        // Cancels the HTTP request itself when the sweep deadline passes.
+        if (signal) query = query.abortSignal(signal);
+        const { data: pending, error } = await query;
+        // A response that arrives after the deadline must not claim or dispatch anything.
+        if (signal?.aborted) return;
 
         if (error) {
             console.error('[DEBUG] Failed to query pending calls after reconnect:', error.message);
@@ -1204,7 +1238,7 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.canRecoverPendingCalls()) {
+            if (!this.canRecoverPendingCalls() || signal?.aborted || (this.ownershipGuard && !(await this.ownsInstance()))) {
                 break;
             }
             observeTransport({
@@ -1337,7 +1371,7 @@ export class RemoteChannel {
      * can take any pending call for this device after a missed notification.
      */
     private async onDoorbell(payload: any, source: CallSource = 'broadcast'): Promise<void> {
-        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut || (this.ownershipGuard && !(await this.ownsInstance()))) {
             return;
         }
         const generation = this.authGeneration;
@@ -1361,7 +1395,7 @@ export class RemoteChannel {
         let claimError;
         for (const delayMs of [0, 500, 1500, 0]) {
             if (delayMs > 0) await this.sleep(delayMs);
-            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut || (this.ownershipGuard && !(await this.ownsInstance()))) return;
             const claim = this.client
                 .from('mcp_remote_calls')
                 .update({ status: 'executing' })
@@ -1376,7 +1410,7 @@ export class RemoteChannel {
                 claim.eq('metadata->>execute_via_mqtt', 'true');
             }
             const { data, error } = await claim.select('*');
-            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut || (this.ownershipGuard && !(await this.ownsInstance()))) return;
             if (error) {
                 claimError = error;
                 console.debug(`[DEBUG] Doorbell claim attempt failed for ${callId}: ${error.message}`);
@@ -1635,6 +1669,13 @@ export class RemoteChannel {
     ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
+        }
+        // A delayed retry re-enters here in the RC stack. Fence that boundary too:
+        // a stale owner must not PATCH a shared call row after losing its profile.
+        if (this.ownershipGuard && !(await this.ownsInstance())) {
+            throw Object.assign(new Error('Remote device profile ownership lost; result write skipped'), {
+                code: 'REMOTE_DEVICE_OWNERSHIP_LOST',
+            });
         }
         // The DB terminal-status trigger stamps completed_at using PostgreSQL
         // time. Do not send a device-generated timestamp.
@@ -1983,7 +2024,7 @@ export class RemoteChannel {
     }
 
     async updateHeartbeat() {
-        if (!this.client) return;
+        if (!this.client || (this.ownershipGuard && !(await this.ownsInstance()))) return;
         // This write asserts status:'online' too, so it MUST respect the
         // shutdown gate — otherwise a heartbeat firing (or in flight) as SIGINT
         // lands can be applied after setOffline()'s subprocess write and leave
@@ -2021,6 +2062,7 @@ export class RemoteChannel {
             this.updateHeartbeat().catch(() => { /* logged inside */ });
         }, HEARTBEAT_INTERVAL_MS);
         this.startTokenRefresh();
+        this.startPendingSweep();
         console.debug(`[DEBUG] Heartbeat started - connectionCheck: 10s, last_seen: ${HEARTBEAT_INTERVAL_MS}ms, tokenRefresh: ${TOKEN_REFRESH_INTERVAL_MS}ms`);
     }
 
@@ -2064,11 +2106,56 @@ export class RemoteChannel {
             this.connectionCheckInterval = null;
         }
         this.stopTokenRefresh();
+        this.stopPendingSweep();
+    }
+
+    /**
+     * Missed doorbells are otherwise recovered only when the channel next
+     * becomes ready. Scan periodically while joined so a call stranded during a
+     * short socket gap is claimed without waiting for another reconnect.
+     */
+    private startPendingSweep(): void {
+        if (this.pendingSweepInterval) return;
+        this.pendingSweepInterval = setInterval(() => {
+            this.sweepPendingCalls().catch(() => { /* logged inside */ });
+        }, PENDING_SWEEP_INTERVAL_MS);
+        this.pendingSweepInterval.unref?.();
+    }
+
+    private stopPendingSweep(): void {
+        if (this.pendingSweepInterval) {
+            clearInterval(this.pendingSweepInterval);
+            this.pendingSweepInterval = null;
+        }
+    }
+
+    /**
+     * One scan at a time; skipped unless the channel is joined and ready.
+     *
+     * The slot is held until the scan settles, not released early at the
+     * deadline. At the deadline the scan's request is aborted, so a stalled
+     * query cannot pile up one hung operation per tick, and a late response
+     * cannot claim or dispatch after the deadline.
+     */
+    private async sweepPendingCalls(): Promise<void> {
+        if (this.pendingSweepInFlight || !this.channelReady || !this.canRecoverPendingCalls()) return;
+        this.pendingSweepInFlight = true;
+        const controller = new AbortController();
+        const deadline = setTimeout(() => {
+            console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; aborting the scan`);
+            controller.abort();
+        }, this.pendingSweepDeadlineMs);
+        try {
+            await this.recoverPendingCalls('after periodic sweep', controller.signal);
+        } finally {
+            clearTimeout(deadline);
+            this.pendingSweepInFlight = false;
+        }
     }
 
     /** @returns whether the row actually took the write. */
     async setOnlineStatus(deviceId: string, status: 'online' | 'offline'): Promise<boolean> {
-        if (!this.client) return false;
+        if (!this.client || (this.ownershipGuard && !(await this.ownsInstance()))) return false;
 
         // Only log if status changed
         if (this.lastDeviceStatus !== status) {
@@ -2103,6 +2190,10 @@ export class RemoteChannel {
             console.debug('[DEBUG] setOffline() skipped - no deviceId or client');
             return;
         }
+        if (this.ownershipGuard && !(await this.ownsInstance())) {
+            console.debug('[DEBUG] setOffline() skipped - profile ownership lost');
+            return;
+        }
 
         console.debug('[DEBUG] setOffline() initiating blocking update for device:', deviceId);
 
@@ -2119,6 +2210,7 @@ export class RemoteChannel {
                 this.sleep(OFFLINE_SESSION_TIMEOUT_MS).then(() => null),
             ]).catch(() => null);
             const session = live ?? this.lastKnownSession;
+            if (this.ownershipGuard && !(await this.ownsInstance())) return;
 
             if (!session?.access_token) {
                 console.error('❌ No valid session for offline update');
