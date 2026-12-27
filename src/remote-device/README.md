@@ -62,9 +62,10 @@ The local process must be running for remote tool calls to reach your computer.
   installation paths are used. A second launch exits without starting another
   local MCP child or marking the shared device offline. The owner PID is shown
   in the refusal message. A process that loses ownership stops dispatch and
-  skips new shared status and result writes. A crashed owner is recovered when
-  its PID is gone; if the PID was reused, the OS process start time is checked
-  when available.
+  skips new shared status and result writes, including delayed retries or a
+  reconnect flush in the RC stack. A crashed owner is recovered when its PID
+  is gone; if the PID was reused, the OS process start time is checked when
+  available.
   The runtime lock is separate from `device.json` and contains no credentials.
   Do not delete it while a connector is running; a stale lock is recovered
   automatically when the owner is proven dead. A live PID is never evicted
