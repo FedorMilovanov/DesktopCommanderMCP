@@ -58,6 +58,18 @@ Full raw evidence is in `docs/concurrency/evidence/`. The baseline matrix has 35
 
 Observed knee: stdio read throughput grows only 14% from 50 to 100 (446.064 → 508.271/s) while P95 rises 131.663 → 208.726 ms. At 100, stdio read event-loop timer lag P95 was 129.488 ms; remote read 103.827 ms; mixed 110–122 ms. This is a saturation signal, not a production capacity limit. The MCP process had up to 201 timeout timers and 122 FDs at 100; FDs returned to 22–23 after the burst in several runs, while timer snapshots can still include SDK cleanup. The 15-minute low-rate run separately showed timers 4→0 and no RSS growth. Fairness Jain=1 and no slow client was observed in equal-work rounds.
 
+### Windows confirmation (synthetic, isolated)
+
+Signed Bridge #884 ran the same 35 combinations on Windows Node `22.23.4`, x64, 20 logical CPUs. All 2,820 requests succeeded; process, faults and fairness passed. These are isolated lab measurements, not production capacity.
+
+| Path / scenario | 100 P95 ms | 100 throughput/s |
+| --- | ---: | ---: |
+| stdio read | 80.854 | 1,359.774 |
+| stdio mixed | 58.988 | 1,962.122 |
+| remote read | 78.614 | 1,449.154 |
+| remote mixed | 54.543 | 1,954.675 |
+| remote recovery | 77.963 | 1,459.674 |
+
 ### C1 — recovery serializes claim RTT (measured, separate from F1)
 
 With an 8 ms fake PostgREST claim RTT, direct MQTT doorbells and recovery were compared on the same real MCP child and fake table:
@@ -77,7 +89,7 @@ At 50: direct P95 140.419 ms vs recovery 405.464 ms; at 20: 60.682 vs 167.306 ms
 - Hung synthetic process: independent diagnostics succeeded; `force_terminate` ended the owned process tree (`Successfully initiated termination`).
 - 1 MiB stdout vs a small file read: the read succeeded; 1,048,682 chars were returned from the completed process output (fixture output plus status text).
 - Local Git clone vs file read: the disposable local clone completed and the independent read succeeded. No network clone was run.
-- Long Node test vs status: an actual `node --test` fixture was active and `list_sessions` returned it. PowerShell was unavailable in this Linux sandbox (`ENOENT`), so Windows PowerShell is not certified here.
+- Long Node test vs status: an actual `node --test` fixture was active and `list_sessions` returned it. PowerShell was unavailable in this Linux sandbox (`ENOENT`); the separate signed Windows harness passed its PowerShell case (independent diagnostics 1.448 ms).
 - Lost start acknowledgement simulation: a marker was written exactly once; `list_sessions` recovered the running PID and `read_process_output` read the marker. No blind rerun.
 - Stalled result delivery: fake table committed then held the acknowledgement; another call completed before release; release confirmed the stalled result. Lost acknowledgement after commit: one execution, read-back `completed`, persistence `confirmed`.
 - Fairness: 100 noisy calls and 15 quiet calls across five other synthetic clients completed; quiet P95 245.727 ms, noisy P95 242.571 ms (ratio 1.013). Earlier ratio was 1.006. This is a finite adversarial run, not an infinite-load fairness proof.
@@ -95,20 +107,20 @@ At 50: direct P95 140.419 ms vs recovery 405.464 ms; at 20: 60.682 vs 167.306 ms
 | L4 leak/resources | short 100-client samples; timers/FDs/listeners/processes | 100-client burst and 15-minute low-rate samples recorded; no sustained high-rate leak certification. |
 | L5 endurance | 15 min / 60 min / 4 h / 24 h | 15 min: 896 rounds / 1,792 requests, zero errors; P95 6.634 ms, P99 10.024 ms, max 29.205 ms; 8,989 samples (recorded on `14ab1387`; stdio is unaffected by #13's optional remote journal). 60 min/4 h/24 h not run. |
 | L6 independent multi-user | separate MCP process/profile per synthetic client | 1/2/5 completed (P95 9.374/34.037/37.610 ms); 10 is supported but not run; 20+ separate processes are not safe on this 4 GiB host. |
-| Windows | read-only CPU/RAM/commit/disk/network/process probe and exact-head tests | Signed #794 exit 0: 2.42–9.21% CPU, 4.594 GB free RAM, 397 established TCP connections; no Desktop Commander process observed. Signed #834 exact-head harness failed in `test-concurrency-lab.js` before the matrix; the lab passed a Windows filesystem path to Node `--import` (local reproduction: `ERR_UNSUPPORTED_ESM_URL_SCHEME`, protocol `c:`). The lab now passes a `file:` URL and captures MCP stderr; a signed Windows retest is queued, not yet certified. |
+| Windows | read-only probe and isolated exact-head harness | Signed #794 exit 0: 2.42–9.21% CPU, 4.594 GB free RAM, 397 established TCP connections; no Commander process observed. Signed #884 exit 0 on exact `fd6b3ce0`: build passed, direct lab 5/5, focused modules 6/6, 35 matrix combinations and 2,820/2,820 requests, process/faults/fairness passed (Node `22.23.4`, x64, 20 logical CPUs). The earlier #834 failure was a Windows `--import` path; #871 published the `file:` URL fix and ran successfully but its outer wrapper misclassified an empty errors object; #884 corrected that wrapper. [Raw signed evidence](concurrency/evidence/windows-harness/README.md). |
 | Production | Supabase/real multi-user traffic | Not run; explicitly out of scope without agreement. |
 
 ## Autonomy research and coordination
 
 - A tool cycle means one assistant tool-dispatch message; commands chained inside one shell call are not separate cycles. `multi_tool_use.parallel` is one dispatch cycle, even if it contains several independent tool calls. This avoids inflating autonomy counts.
 - This Arena session has observed at least 100 tool-dispatch cycles while implementing and testing the lab; this is an observation, not a ChatGPT limit or a guarantee. No claim is made that Desktop Commander caused ChatGPT to stop.
-- GitHub-only: read access to target main/PRs works; direct Git push from this sandbox returned 403. Publication through signed Windows Bridge verified exact remote tips: #792 exit 0 `80bedf28` (sync), #798 exit 0 `c823bd46` (lab); #798 also posted target PR #9 comment `8133336968`. Do not rerun an uncertain publication without checking the exact issue/nonce and remote branch tip.
+- GitHub-only: read access to target main/PRs works; direct Git push from this sandbox returned 403. Publication through signed Windows Bridge verified exact remote tips: #792 exit 0 `80bedf28` (sync), #798 exit 0 `c823bd46` (lab), #833 exit 0 `24cf738b` (evidence and `f614b21c` synchronization), and #871 `fd6b3ce0` (Windows preload fix; publication succeeded although the outer validation later failed). #798/#833 also posted target PR #9 comments `8133336968`/`8136344626`. Do not rerun an uncertain publication without checking the exact issue/nonce and remote branch tip.
 - Commander-only: real stdio and remote handler/persistence lab ran locally in isolation. Commander+GitHub: target inspection and publication coordination are separate; publication is claimed only after the remote branch tip is verified. Bridge-only: #794 signed exit 0 provided the read-only Windows aggregate probe. Multiple agents: #9/#11/#12/#13 history and comments were inspected; MAX COMMANDER owns architecture/integration, RELIABILITY GRANDMASTER owns F1, this branch does not duplicate F1. The first additional publication and Windows jobs (#819/#818) failed closed because main advanced to #13; the branch was synchronized to `f614b21c` before retrying.
 - To compare modes reproducibly, record `mode`, `tool_cycle`, `commands_in_cycle` (informational only), `stop_reason` (`explicit`, `tool_error`, `timeout`, `rate_limit`, `transport`, `unknown`), `last_ack`, `result_delivery`, and `evidence_url`. Do not infer the cause of an agent stop from a missing result alone. See [autonomy observations and comparison protocol](concurrency/autonomy-log.md).
 
 ## Next actions
 
-1. Signed publication and read-only probe are verified; additional local evidence should be published separately and verified before claiming remote availability.
+1. Signed publication, read-only probe and isolated Windows harness are verified. The latest exact feature tip is `fd6b3ce0`; `main` remains `f614b21c`. The Windows raw evidence is stored under `docs/concurrency/evidence/windows-harness/`.
 2. 15-minute low-rate endurance completed (see above); if infrastructure is available, repeat 60 min/4 h/24 h separately on a quiet host.
 3. C1 and the claim-stall observation were sent to target PR #9 comment `8133336968`; do not implement a competing F1 fix.
 4. If MAX approves a bounded recovery scheduler, benchmark 1/4/8/16 workers with the same 8 ms RTT, explicit global cap/overflow behavior and before/after evidence. Keep profile singleton scope unchanged.

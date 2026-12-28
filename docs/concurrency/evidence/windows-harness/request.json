@@ -1,0 +1,16 @@
+{
+  "id": "dc-concurrency-wave7-windows-fix-r6",
+  "repository": "FedorMilovanov/arena-local-bridge",
+  "issue": 884,
+  "issueUrl": "https://github.com/FedorMilovanov/arena-local-bridge/issues/884",
+  "nonce": "arena-accept-dc-concurrency-wave7-8f62bbc7617951d65ad2530d",
+  "state": "SUBMITTED",
+  "preparedAt": "2026-12-28T10:37:35.326Z",
+  "submittedAt": "2026-12-28T10:37:35Z",
+  "type": "powershell",
+  "timeoutSec": 600,
+  "workingDirectory": null,
+  "taskFile": "windows-harness.ps1",
+  "taskSha256": "54867bde1a50f4008fe530b425b20a686b0dab56fbeefbdf0d09c9f44f3c70b2",
+  "title": "BRIDGE: powershell"
+}

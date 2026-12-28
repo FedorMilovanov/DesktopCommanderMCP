@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "bridge": {
+    "issue": 884,
+    "commentId": 8148251776,
+    "commentUrl": "https://github.com/FedorMilovanov/arena-local-bridge/issues/884#issuecomment-8148251776",
+    "nonce": "arena-accept-dc-concurrency-wave7-8f62bbc7617951d65ad2530d",
+    "taskSha256": "54867bde1a50f4008fe530b425b20a686b0dab56fbeefbdf0d09c9f44f3c70b2",
+    "status": "COMPLETED",
+    "exitCode": 0,
+    "signatureValid": true,
+    "utc": "2026-12-28T11:09:03.0533579Z",
+    "roundTripSec": 1888
+  },
+  "target": {
+    "branch": "arena/a9db6110-arena-local-bridge",
+    "commit": "fd6b3ce02998be1ac6a59323fdd2a85304b97666",
+    "tree": "382c4179bccbee4b4d529d44f01acb0606bf9340",
+    "parent": "24cf738b9230626bc8a50f2ba725a0738821c9fb",
+    "main": "f614b21c253aef6e0ce789d7efa624df98a60071"
+  },
+  "host": { "platform": "win32", "node": "v22.23.4", "arch": "x64", "cpus": 20, "totalMemory": 34062127104 },
+  "matrix": { "startedAt": "2026-12-28T11:08:03.772Z", "finishedAt": "2026-12-28T11:08:45.467Z", "entries": 35, "requests": 2820, "succeeded": 2820, "errorGroups": 0 },
+  "focused": { "directTests": 5, "directPassed": 5, "modules": 6, "passed": 6, "failed": 0, "skippedChecks": 0, "durationMs": 16187 },
+  "cases": { "process": true, "faults": true, "fairness": true, "diagnosticsMs": 10.563, "powershellMs": 1.448, "lostStartMarkerCount": 1, "stdoutLength": 1048682, "quietP95": 77.425, "noisyP95": 75.969, "fairnessRatio": 1.019 },
+  "n100": [
+    { "mode": "stdio", "scenario": "read", "requests": 300, "succeeded": 300, "p50": 66.281, "p95": 80.854, "p99": 80.899, "throughput": 1359.774 },
+    { "mode": "stdio", "scenario": "mixed", "requests": 300, "succeeded": 300, "p50": 41.253, "p95": 58.988, "p99": 59.023, "throughput": 1962.122 },
+    { "mode": "remote", "scenario": "read", "requests": 300, "succeeded": 300, "p50": 66.208, "p95": 78.614, "p99": 78.65, "throughput": 1449.154 },
+    { "mode": "remote", "scenario": "mixed", "requests": 300, "succeeded": 300, "p50": 46.515, "p95": 54.543, "p99": 54.589, "throughput": 1954.675 },
+    { "mode": "remote", "scenario": "recovery", "requests": 300, "succeeded": 300, "p50": 64.141, "p95": 77.963, "p99": 77.98, "throughput": 1459.674 }
+  ],
+  "sha256": {
+    "windows-build.log.gz": "1de103b7107304339384c48e03df39251f23d41dbf6619a543c442c5b4b5abaf",
+    "windows-direct.log.gz": "7616e75e242e19e512099ebd524627483aeb453404a313ce912a2dd5693e67d2",
+    "windows-tests.log.gz": "b4d428189f33ddbdcd0b6a301086cf2cdf904acd2ded6a09a9353b8f7f6d75b4",
+    "windows-lab.log.gz": "26683ae54526b10aa369a055f213b4bd55f821913278601d178e8abad2fb96fe",
+    "windows-matrix.json.gz": "d9e4a4b0762fd3bd969bceb15a897946f41535d6be1b2e625a3d2b7171f173e6",
+    "windows-cases.json.gz": "173ee84024acdd4edcfcf997a8d45334bc9a2477131a1abf888cd76f66ba3423"
+  }
+}
