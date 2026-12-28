@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient, Session, UserResponse, User, RealtimeChannel } from '@supabase/supabase-js';
+import fs from 'fs';
 import { captureRemote } from '../utils/capture.js';
 import { observeTransport } from './transport-telemetry.js';
 import { RealtimeHealthTelemetry } from './realtime-health-telemetry.js';
@@ -288,6 +289,18 @@ export class RemoteChannel {
         generation: number;
         timer: NodeJS.Timeout;
     }>();
+    /** Retries dropped from the in-memory schedule without a terminal write
+     * (ownership fence, stopping guards) but kept in the on-disk journal for
+     * the real owner / next process. The map semantics stay exactly as
+     * before journaling: a fire always removes its entry from the schedule. */
+    private journaledRetries = new Map<string, {
+        status: string;
+        result: unknown;
+        errorMessage: string | null;
+        expectedStatus?: string;
+        step: number;
+    }>();
+    private resultRetryJournalRestored = false;
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -358,7 +371,12 @@ export class RemoteChannel {
     private _user: User | null = null;
     get user(): User | null { return this._user; }
 
-    constructor(private readonly enrollment?: { serverUrl: string }) {}
+    constructor(
+        private readonly enrollment?: { serverUrl: string },
+        /** On-disk journal mirroring pending result-write retries so a computed
+         * result survives this process; unset disables durability (tests). */
+        private readonly pendingResultRetryJournalPath?: string,
+    ) {}
 
     initialize(url: string, key: string): void {
         // autoRefreshToken:false — we drive refresh ourselves (startTokenRefresh(),
@@ -1933,20 +1951,92 @@ export class RemoteChannel {
         entry.timer = setTimeout(() => this.firePendingResultRetry(callId), this.resultWriteRetryDelaysMs[step]);
         entry.timer.unref?.();
         this.pendingResultRetries.set(callId, entry);
+        this.persistPendingResultRetries();
     }
 
     /** Fire one scheduled delayed retry now (timer expiry or reconnect flush). */
     private firePendingResultRetry(callId: string): void {
         const entry = this.pendingResultRetries.get(callId);
         if (!entry) return;
+        // The schedule slot is released before any write attempt (the
+        // ownership-fence contract). The journal lags deliberately: it only
+        // drops the entry on a terminal outcome below, so a crash mid-PATCH
+        // leaves it journaled and the compare-and-set refire stays safe.
         this.pendingResultRetries.delete(callId);
         clearTimeout(entry.timer);
-        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
-        if (entry.generation !== this.authGeneration) return;
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            // Cannot write from this instance right now: keep the computed
+            // result journaled for the next flush/process instead of dropping.
+            this.retainJournaledRetry(callId, entry);
+            return;
+        }
+        if (entry.generation !== this.authGeneration) {
+            // Stale within this process across a re-auth: dropped by design.
+            this.journaledRetries.delete(callId);
+            this.persistPendingResultRetries();
+            return;
+        }
         void this.updateCallResult(callId, entry.status, entry.result, entry.errorMessage, {
             expectedStatus: entry.expectedStatus ?? 'executing',
             delayedRetry: entry.step + 1,
-        }).catch(() => {});
+        }).then((outcome) => {
+            if (outcome === 'unknown' || outcome === 'unconfirmed') {
+                // updateCallResult schedules the next step itself (the map
+                // slot is free); arm it here only if it could not.
+                if (!this.pendingResultRetries.has(callId)) {
+                    this.scheduleDelayedResultRetry(callId, entry.status, entry.result, entry.errorMessage, {
+                        expectedStatus: entry.expectedStatus,
+                        delayedRetry: entry.step + 1,
+                    });
+                }
+                return;
+            }
+            // Terminal (confirmed / not-applied / rejection reported): the
+            // journal entry is done.
+            this.journaledRetries.delete(callId);
+            this.persistPendingResultRetries();
+        }).catch(() => {
+            // The ownership fence (or a missing client) threw before any
+            // PATCH: nothing was written. Retain journaled-only so the real
+            // owner — this process after a restart, if ownership returns —
+            // can still land the computed result.
+            this.retainJournaledRetry(callId, entry);
+        });
+    }
+
+    private serializeRetryEntryForJournal(callId: string, entry: {
+        status: string;
+        result: unknown;
+        errorMessage: string | null;
+        expectedStatus?: string;
+        step: number;
+    }) {
+        return {
+            callId,
+            status: entry.status,
+            result: entry.result ?? null,
+            errorMessage: entry.errorMessage ?? null,
+            expectedStatus: entry.expectedStatus,
+            step: entry.step,
+        };
+    }
+
+    /** Keep a fenced/guarded retry in the on-disk journal (only), for the real owner. */
+    private retainJournaledRetry(callId: string, entry: {
+        status: string;
+        result: unknown;
+        errorMessage: string | null;
+        expectedStatus?: string;
+        step: number;
+    }): void {
+        this.journaledRetries.set(callId, {
+            status: entry.status,
+            result: entry.result,
+            errorMessage: entry.errorMessage,
+            expectedStatus: entry.expectedStatus,
+            step: entry.step,
+        });
+        this.persistPendingResultRetries();
     }
 
     /**
@@ -1957,8 +2047,78 @@ export class RemoteChannel {
      * write for; an empty map is the common case and costs nothing.
      */
     private flushPendingResultRetries(): void {
+        this.restorePendingResultRetries();
         for (const callId of [...this.pendingResultRetries.keys()]) {
             this.firePendingResultRetry(callId);
+        }
+    }
+
+    /**
+     * Mirror the in-memory pending-retry map to disk (atomic tmp+rename).
+     * The map alone dies with the process: a crash, reboot, or update inside
+     * the retry window would lose a computed result forever and strand its
+     * row in `executing` until the backend sweep times it out. The journal
+     * is at-least-once by design — a crash mid-PATCH leaves the entry in
+     * place, and the compare-and-set write makes the refire safe. Failures
+     * here never break the write path: in-memory retries continue regardless.
+     */
+    private persistPendingResultRetries(): void {
+        if (!this.pendingResultRetryJournalPath) return;
+        try {
+            // Scheduled entries plus journaled-only retentions (fenced writes
+            // that left the in-memory schedule but are not terminal yet).
+            const byCallId = new Map<string, ReturnType<RemoteChannel['serializeRetryEntryForJournal']>>();
+            for (const [callId, entry] of this.journaledRetries) byCallId.set(callId, this.serializeRetryEntryForJournal(callId, entry));
+            for (const [callId, entry] of this.pendingResultRetries) byCallId.set(callId, this.serializeRetryEntryForJournal(callId, entry));
+            const entries = [...byCallId.values()];
+            const tmp = `${this.pendingResultRetryJournalPath}.${process.pid}.tmp`;
+            fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }));
+            fs.renameSync(tmp, this.pendingResultRetryJournalPath);
+        } catch (error: any) {
+            console.error('[DEBUG] Failed to persist pending result retries:', error?.message);
+        }
+    }
+
+    /**
+     * Load journaled retries left by a previous process (once per instance,
+     * at the first flush — startup or reconnect). Restored entries join the
+     * map dormant and are fired by that same flush; their writes pass the
+     * same guards and ownership fence as any other result write. A corrupt
+     * journal is moved aside and ignored, never blocking startup.
+     */
+    private restorePendingResultRetries(): void {
+        if (this.resultRetryJournalRestored || !this.pendingResultRetryJournalPath) return;
+        this.resultRetryJournalRestored = true;
+        let parsed: any;
+        try {
+            parsed = JSON.parse(fs.readFileSync(this.pendingResultRetryJournalPath, 'utf8'));
+        } catch (error: any) {
+            if (error?.code !== 'ENOENT') {
+                console.error('[DEBUG] Pending result-retry journal unreadable; starting clean:', error?.message);
+                try { fs.renameSync(this.pendingResultRetryJournalPath, `${this.pendingResultRetryJournalPath}.corrupt`); } catch { /* best effort */ }
+            }
+            return;
+        }
+        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        let restored = 0;
+        for (const raw of entries.slice(0, 1000)) {
+            if (!raw || typeof raw.callId !== 'string' || typeof raw.status !== 'string') continue;
+            const step = Number.isInteger(raw.step) && raw.step >= 0 ? raw.step : 0;
+            if (step >= this.resultWriteRetryDelaysMs.length) continue;
+            if (this.pendingResultRetries.has(raw.callId)) continue;
+            this.pendingResultRetries.set(raw.callId, {
+                status: raw.status,
+                result: raw.result ?? null,
+                errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : null,
+                expectedStatus: typeof raw.expectedStatus === 'string' ? raw.expectedStatus : undefined,
+                step,
+                generation: this.authGeneration,
+                timer: undefined as unknown as NodeJS.Timeout,
+            });
+            restored++;
+        }
+        if (restored > 0) {
+            console.log(`[DEBUG] Restored ${restored} journaled result-write retr${restored === 1 ? 'y' : 'ies'} from previous process`);
         }
     }
 

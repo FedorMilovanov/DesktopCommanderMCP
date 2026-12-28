@@ -3,7 +3,7 @@
 ## Scope and provenance
 
 - Product: `FedorMilovanov/DesktopCommanderMCP`, not Arena Local Bridge. Bridge is only the Windows publication/access path.
-- Baseline inspected: `main` `14ab13875c220354602e2cc8eb41b2471d29cc9b` (merge #12; exact tree `f05d1954e43bce6ed11df7a4b2530b5862fc237c`). #9 and #12 are merged; #11 is closed as integrated. The feature history remains `9bcfe28f4232d39449277f44e2197eed04bb823e`; synchronization merge `80bedf2831fd4f67642da7eeaf07568cce5fbc24` (same tree as main) and lab checkpoint `c823bd46e2edb4da4ceb110f7911dbd4c8e1705e` were pushed via signed Bridge #792/#798. The lab is additive; it does not alter production scheduling or F1.
+- Baseline inspected: `main` `f614b21c253aef6e0ce789d7efa624df98a60071` (merge #13; exact tree `0cae06b51738601d6ca841bd9f35536a50d7c250`). #9/#12/#13 are merged; #11 is closed as integrated. #13 adds an optional on-disk result-retry journal; this lab constructs `RemoteChannel` without a journal path, so it remains synthetic and does not touch a real profile. The feature history remains `9bcfe28f4232d39449277f44e2197eed04bb823e`; synchronization merge `80bedf2831fd4f67642da7eeaf07568cce5fbc24` (exact `14ab1387` tree) and lab checkpoint `c823bd46e2edb4da4ceb110f7911dbd4c8e1705e` were pushed via signed Bridge #792/#798. The lab is additive; it does not alter production scheduling or F1.
 - No production Supabase, no real shared profile, no external Git clone, no GPU, no stopping another user's process. Every MCP child gets its own temporary HOME/USERPROFILE. The fake PostgREST table exists only in memory. Parent and child telemetry are disabled; feature flags point at a dead loopback address. The real Git clone fixture is local and disposable.
 - Linux sandbox: Node `22.22.3`, x64, two logical CPUs, 4 GiB total memory. These are synthetic results, not Windows or production certification.
 
@@ -50,13 +50,13 @@ Full raw evidence is in `docs/concurrency/evidence/`. The baseline matrix has 35
 
 | Path / scenario | 1 P95 ms | 10 P95 ms | 20 P95 ms | 50 P95 ms | 100 P95 ms | 100 throughput/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| stdio read | 7.883 | 42.978 | 69.163 | 132.964 | 203.680 | 537.979 |
-| stdio mixed | 7.528 | 35.200 | 70.529 | 90.601 | 187.296 | 733.513 |
-| remote read | 18.924 | 52.383 | 64.442 | 109.981 | 237.155 | 576.455 |
-| remote mixed | 18.902 | 40.412 | 65.671 | 93.586 | 134.578 | 752.830 |
-| remote recovery | 7.602 | 47.133 | 73.681 | 88.011 | 165.463 | 617.014 |
+| stdio read | 19.362 | 53.419 | 78.020 | 131.663 | 208.726 | 508.271 |
+| stdio mixed | 18.371 | 53.262 | 61.624 | 119.957 | 215.123 | 691.380 |
+| remote read | 8.868 | 54.986 | 79.476 | 109.593 | 183.758 | 603.585 |
+| remote mixed | 7.388 | 49.335 | 67.345 | 82.354 | 173.714 | 708.708 |
+| remote recovery | 23.398 | 54.952 | 69.262 | 138.296 | 164.012 | 672.452 |
 
-Observed knee: stdio read throughput is flat from 50 to 100 (536.437 → 537.979/s) while P95 rises 132.964 → 203.680 ms. At 100, stdio read event-loop timer lag P95 was 151.154 ms; remote read 123.737 ms; mixed 118–126 ms. This is a saturation signal, not a production capacity limit. The MCP process had up to 200 timeout timers and 120+ FDs at 100; FDs returned to 22 after the burst in several runs, while timer snapshots can still include SDK cleanup. The 15-minute low-rate run separately showed timers 4→0 and no RSS growth. Fairness Jain=1 and no slow client was observed in equal-work rounds.
+Observed knee: stdio read throughput grows only 14% from 50 to 100 (446.064 → 508.271/s) while P95 rises 131.663 → 208.726 ms. At 100, stdio read event-loop timer lag P95 was 129.488 ms; remote read 103.827 ms; mixed 110–122 ms. This is a saturation signal, not a production capacity limit. The MCP process had up to 201 timeout timers and 122 FDs at 100; FDs returned to 22–23 after the burst in several runs, while timer snapshots can still include SDK cleanup. The 15-minute low-rate run separately showed timers 4→0 and no RSS growth. Fairness Jain=1 and no slow client was observed in equal-work rounds.
 
 ### C1 — recovery serializes claim RTT (measured, separate from F1)
 
@@ -64,23 +64,23 @@ With an 8 ms fake PostgREST claim RTT, direct MQTT doorbells and recovery were c
 
 | 100 calls | direct doorbells | recovery |
 | --- | ---: | ---: |
-| dispatch P95 | 15.003 ms | 792.014 ms |
-| end-to-end P95 | 198.087 ms | 795.197 ms |
-| throughput | 530.008/s | 119.511/s |
+| dispatch P95 | 20.115 ms | 807.935 ms |
+| end-to-end P95 | 234.315 ms | 810.943 ms |
+| throughput | 426.963/s | 117.720/s |
 | max concurrent claims | 100 | 1 |
 
-At 50: direct P95 99.177 ms vs recovery 403.183 ms; at 20: 91.927 vs 166.344 ms. An earlier run (published in #9 comment `8133336968`) measured 204.591 vs 806.582 ms and 518.875 vs 118.169/s; the conclusion is stable. The product currently serializes claims in recovery; direct execution is already concurrent. Proposed for MAX COMMANDER: bounded claim workers (for example 8, not 100), a per-device cap and explicit overflow/backpressure; benchmark 1/4/8/16 before adoption. No production fix is included here because F1 and architecture/integration are owned separately; the lab supplies reproducible before evidence.
+At 50: direct P95 140.419 ms vs recovery 405.464 ms; at 20: 60.682 vs 167.306 ms. Earlier runs (including #9 comment `8133336968`) measured 198–205 ms direct vs 795–807 ms recovery; the conclusion is stable. The product currently serializes claims in recovery; direct execution is already concurrent. Proposed for MAX COMMANDER: bounded claim workers (for example 8, not 100), a per-device cap and explicit overflow/backpressure; benchmark 1/4/8/16 before adoption. No production fix is included here because F1 and architecture/integration are owned separately; the lab supplies reproducible before evidence.
 
 ### Lifecycle and fault observations
 
-- Long shell process vs diagnostics: independent `list_sessions`/file read completed in 6.785 ms while a 950 ms process was running; completed output remained readable (an earlier run measured 10.126 ms).
+- Long shell process vs diagnostics: independent `list_sessions`/file read completed in 6.855 ms while a 950 ms process was running; completed output remained readable (earlier runs measured 6.785–10.126 ms).
 - Hung synthetic process: independent diagnostics succeeded; `force_terminate` ended the owned process tree (`Successfully initiated termination`).
 - 1 MiB stdout vs a small file read: the read succeeded; 1,048,682 chars were returned from the completed process output (fixture output plus status text).
 - Local Git clone vs file read: the disposable local clone completed and the independent read succeeded. No network clone was run.
 - Long Node test vs status: an actual `node --test` fixture was active and `list_sessions` returned it. PowerShell was unavailable in this Linux sandbox (`ENOENT`), so Windows PowerShell is not certified here.
 - Lost start acknowledgement simulation: a marker was written exactly once; `list_sessions` recovered the running PID and `read_process_output` read the marker. No blind rerun.
 - Stalled result delivery: fake table committed then held the acknowledgement; another call completed before release; release confirmed the stalled result. Lost acknowledgement after commit: one execution, read-back `completed`, persistence `confirmed`.
-- Fairness: 100 noisy calls and 15 quiet calls across five other synthetic clients completed; quiet P95 226.858 ms, noisy P95 225.515 ms (ratio 1.006). This is a finite adversarial run, not an infinite-load fairness proof.
+- Fairness: 100 noisy calls and 15 quiet calls across five other synthetic clients completed; quiet P95 245.727 ms, noisy P95 242.571 ms (ratio 1.013). Earlier ratio was 1.006. This is a finite adversarial run, not an infinite-load fairness proof.
 - Single-client network loss model: one synthetic caller stopped observing its response while its row completed; another agent completed; no rerun. This is not a real network drop or a claim about ChatGPT.
 - Simultaneous reconnects: three concurrent recovery calls for 10 rows produced 10 completed rows, one execution each, and 30 claim attempts (CAS duplicates are expected; no duplicate tool execution).
 - A stalled direct claim did not prevent another direct doorbell from completing; in recovery, the next row was held behind the stalled claim until release. This is additional evidence for RELIABILITY GRANDMASTER's F1 boundary, not a competing fix.
@@ -89,12 +89,12 @@ At 50: direct P95 99.177 ms vs recovery 403.183 ms; at 20: 91.927 vs 166.344 ms.
 
 | Level | Scope | Status |
 | --- | --- | --- |
-| L1 functional | build + focused lab unit tests; real stdio and remote mock smoke | Linux build succeeded; six focused runner modules passed, zero skipped checks: `test-concurrency-lab.js`, `test-remote-device-single-instance.js` (16/16 internally), `test-remote-pending-recovery.js`, `test-remote-sweep-no-retry-flush.js`, `test-remote-result-write-disambiguation.js`, `test-start-process-post-resolve-concurrent.js`. Full current-main suite: 286/286 modules passed, zero failures, 36 precondition skips (Windows/PowerShell/Chrome and similar), 711.7 s. |
+| L1 functional | build + focused lab unit tests; real stdio and remote mock smoke | Linux build succeeded; six focused runner modules passed, zero skipped checks: `test-concurrency-lab.js`, `test-remote-device-single-instance.js` (16/16 internally), `test-remote-pending-recovery.js`, `test-remote-sweep-no-retry-flush.js`, `test-remote-result-write-disambiguation.js`, `test-start-process-post-resolve-concurrent.js`. Full suite on latest `f614b21c`: 286/286 modules passed, zero failures, 36 precondition skips (Windows/PowerShell/Chrome and similar), 722.4 s. The earlier `14ab1387` full run also passed 286/286 (711.7 s). |
 | L2 concurrent | 1, 2, 5, 10, 20, 50, 100 synthetic logical clients | Completed on Linux; no errors in baseline. |
 | L3 load | 8 ms claim RTT and 100 concurrent; direct vs recovery | Completed on Linux; not production load. |
 | L4 leak/resources | short 100-client samples; timers/FDs/listeners/processes | 100-client burst and 15-minute low-rate samples recorded; no sustained high-rate leak certification. |
-| L5 endurance | 15 min / 60 min / 4 h / 24 h | 15 min: 896 rounds / 1,792 requests, zero errors; P95 6.634 ms, P99 10.024 ms, max 29.205 ms; 8,989 samples. 60 min/4 h/24 h not run. |
-| L6 independent multi-user | separate MCP process/profile per synthetic client | 1/2/5 completed (P95 8.434/30.934/77.103 ms); 10 is supported but not run; 20+ separate processes are not safe on this 4 GiB host. |
+| L5 endurance | 15 min / 60 min / 4 h / 24 h | 15 min: 896 rounds / 1,792 requests, zero errors; P95 6.634 ms, P99 10.024 ms, max 29.205 ms; 8,989 samples (recorded on `14ab1387`; stdio is unaffected by #13's optional remote journal). 60 min/4 h/24 h not run. |
+| L6 independent multi-user | separate MCP process/profile per synthetic client | 1/2/5 completed (P95 9.374/34.037/37.610 ms); 10 is supported but not run; 20+ separate processes are not safe on this 4 GiB host. |
 | Windows | read-only CPU/RAM/commit/disk/network/process probe and exact-head tests | Signed #794 exit 0: 2.42–9.21% CPU, 4.594 GB free RAM, 397 established TCP connections; no Desktop Commander process observed. An isolated exact-head Windows harness is separate; no Windows harness result is claimed here until its signed job completes. |
 | Production | Supabase/real multi-user traffic | Not run; explicitly out of scope without agreement. |
 
@@ -103,7 +103,7 @@ At 50: direct P95 99.177 ms vs recovery 403.183 ms; at 20: 91.927 vs 166.344 ms.
 - A tool cycle means one assistant tool-dispatch message; commands chained inside one shell call are not separate cycles. `multi_tool_use.parallel` is one dispatch cycle, even if it contains several independent tool calls. This avoids inflating autonomy counts.
 - This Arena session has observed at least 100 tool-dispatch cycles while implementing and testing the lab; this is an observation, not a ChatGPT limit or a guarantee. No claim is made that Desktop Commander caused ChatGPT to stop.
 - GitHub-only: read access to target main/PRs works; direct Git push from this sandbox returned 403. Publication through signed Windows Bridge verified exact remote tips: #792 exit 0 `80bedf28` (sync), #798 exit 0 `c823bd46` (lab); #798 also posted target PR #9 comment `8133336968`. Do not rerun an uncertain publication without checking the exact issue/nonce and remote branch tip.
-- Commander-only: real stdio and remote handler/persistence lab ran locally in isolation. Commander+GitHub: target inspection and publication coordination are separate; publication is claimed only after the remote branch tip is verified. Bridge-only: #794 signed exit 0 provided the read-only Windows aggregate probe. Multiple agents: #9/#11/#12 history and comments were inspected; MAX COMMANDER owns architecture/integration, RELIABILITY GRANDMASTER owns F1, this branch does not duplicate F1.
+- Commander-only: real stdio and remote handler/persistence lab ran locally in isolation. Commander+GitHub: target inspection and publication coordination are separate; publication is claimed only after the remote branch tip is verified. Bridge-only: #794 signed exit 0 provided the read-only Windows aggregate probe. Multiple agents: #9/#11/#12/#13 history and comments were inspected; MAX COMMANDER owns architecture/integration, RELIABILITY GRANDMASTER owns F1, this branch does not duplicate F1. The first additional publication and Windows jobs (#819/#818) failed closed because main advanced to #13; the branch was synchronized to `f614b21c` before retrying.
 - To compare modes reproducibly, record `mode`, `tool_cycle`, `commands_in_cycle` (informational only), `stop_reason` (`explicit`, `tool_error`, `timeout`, `rate_limit`, `transport`, `unknown`), `last_ack`, `result_delivery`, and `evidence_url`. Do not infer the cause of an agent stop from a missing result alone. See [autonomy observations and comparison protocol](concurrency/autonomy-log.md).
 
 ## Next actions
