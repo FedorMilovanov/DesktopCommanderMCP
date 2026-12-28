@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
 
 export const LEVELS = [1, 2, 5, 10, 20, 50, 100];
 export const round = (n) => Number(n.toFixed(3));
@@ -130,4 +129,4 @@ export class ResourceMonitor {
   }
 }
 
-export function resourcePreloadPath() { return fileURLToPath(new URL('./lab-preload.mjs', import.meta.url)); }
+export function resourcePreloadPath() { return new URL('./lab-preload.mjs', import.meta.url).href; }

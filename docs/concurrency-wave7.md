@@ -95,7 +95,7 @@ At 50: direct P95 140.419 ms vs recovery 405.464 ms; at 20: 60.682 vs 167.306 ms
 | L4 leak/resources | short 100-client samples; timers/FDs/listeners/processes | 100-client burst and 15-minute low-rate samples recorded; no sustained high-rate leak certification. |
 | L5 endurance | 15 min / 60 min / 4 h / 24 h | 15 min: 896 rounds / 1,792 requests, zero errors; P95 6.634 ms, P99 10.024 ms, max 29.205 ms; 8,989 samples (recorded on `14ab1387`; stdio is unaffected by #13's optional remote journal). 60 min/4 h/24 h not run. |
 | L6 independent multi-user | separate MCP process/profile per synthetic client | 1/2/5 completed (P95 9.374/34.037/37.610 ms); 10 is supported but not run; 20+ separate processes are not safe on this 4 GiB host. |
-| Windows | read-only CPU/RAM/commit/disk/network/process probe and exact-head tests | Signed #794 exit 0: 2.42–9.21% CPU, 4.594 GB free RAM, 397 established TCP connections; no Desktop Commander process observed. An isolated exact-head Windows harness is separate; no Windows harness result is claimed here until its signed job completes. |
+| Windows | read-only CPU/RAM/commit/disk/network/process probe and exact-head tests | Signed #794 exit 0: 2.42–9.21% CPU, 4.594 GB free RAM, 397 established TCP connections; no Desktop Commander process observed. Signed #834 exact-head harness failed in `test-concurrency-lab.js` before the matrix; the lab passed a Windows filesystem path to Node `--import` (local reproduction: `ERR_UNSUPPORTED_ESM_URL_SCHEME`, protocol `c:`). The lab now passes a `file:` URL and captures MCP stderr; a signed Windows retest is queued, not yet certified. |
 | Production | Supabase/real multi-user traffic | Not run; explicitly out of scope without agreement. |
 
 ## Autonomy research and coordination

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { jain, percentile, procSnapshot, stats } from './concurrency/lab-metrics.js';
+import { jain, percentile, procSnapshot, resourcePreloadPath, stats } from './concurrency/lab-metrics.js';
 import { DEVICE, deferred, makeTable } from './concurrency/lab-mock.js';
 import { run } from './concurrency/lab.js';
 
@@ -18,6 +18,7 @@ test('nearest-rank percentiles and fairness are deterministic', () => {
   assert.equal(percentile([], 95), null);
   assert.equal(jain([3, 3, 3]), 1);
   assert.equal(jain([0, 0, 3]), 0.333);
+  assert.equal(new URL(resourcePreloadPath()).protocol, 'file:');
   if (process.platform === 'linux') assert.ok(procSnapshot(process.pid).rss > 0);
 });
 

@@ -53,6 +53,8 @@ async function connect(home, file) {
   const resource = path.join(home, 'mcp-resources.json');
   const env = { ...process.env, HOME: home, USERPROFILE: home, DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1', DC_FLAG_URL: 'http://127.0.0.1:9/', DC_REMOTE_DEVICE: 'true', DC_LAB_RESOURCE_FILE: resource };
   const transport = serverTransport({ env, nodeArgs: ['--import', resourcePreloadPath()] });
+  let stderr = '';
+  transport.stderr?.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-4000); });
   const client = new Client({ name: 'desktop-commander-client', version: '1.0.0' }, { capabilities: {} });
   try {
     await client.connect(transport, { timeout: 30_000 });
@@ -65,6 +67,7 @@ async function connect(home, file) {
     return { client, integration, transport, monitor };
   } catch (error) {
     await closeClient(client);
+    if (stderr.trim() && error instanceof Error) error.message += `\nMCP stderr: ${stderr.trim()}`;
     throw error;
   }
 }
