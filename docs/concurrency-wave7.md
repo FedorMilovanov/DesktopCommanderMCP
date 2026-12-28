@@ -120,7 +120,7 @@ At 50: direct P95 140.419 ms vs recovery 405.464 ms; at 20: 60.682 vs 167.306 ms
 
 ## Next actions
 
-1. Signed publication, read-only probe and isolated Windows harness are verified. The latest exact feature tip is `fd6b3ce0`; `main` remains `f614b21c`. The Windows raw evidence is stored under `docs/concurrency/evidence/windows-harness/`.
+1. Signed publication, read-only probe and isolated Windows harness are verified. The Windows harness tested exact feature commit `fd6b3ce0`; documentation-only commits may advance the feature tip beyond it. `main` remains `f614b21c`. The Windows raw evidence is stored under `docs/concurrency/evidence/windows-harness/` and was published separately via signed Bridge #894.
 2. 15-minute low-rate endurance completed (see above); if infrastructure is available, repeat 60 min/4 h/24 h separately on a quiet host.
 3. C1 and the claim-stall observation were sent to target PR #9 comment `8133336968`; do not implement a competing F1 fix.
 4. If MAX approves a bounded recovery scheduler, benchmark 1/4/8/16 workers with the same 8 ms RTT, explicit global cap/overflow behavior and before/after evidence. Keep profile singleton scope unchanged.
