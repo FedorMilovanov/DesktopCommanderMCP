@@ -78,7 +78,7 @@ Execute long-running terminal commands on your computer and manage processes thr
 - Safety guardrails (not a sandbox — see [SECURITY.md](SECURITY.md)):
   - Symlink traversal prevention on file operations
   - Command blocklist for accidental execution
-  - [Docker isolation](#option-6-docker-installation--auto-updates-no-nodejs-required) for complete isolation
+  - [Docker setup](#docker-setup) and host folder permissions
 
 ## How to install
 
@@ -191,10 +191,11 @@ The setup command will install dependencies, build the server, and configure Cla
 
 </details>
 
+<a name="docker-setup"></a>
 <details>
 <summary><b>Option 6: Docker Installation 🐳 ⭐ Auto-Updates (No Node.js Required)</b></summary>
 
-Perfect for users who want isolation or don't have Node.js installed. Runs in a sandboxed Docker container with a persistent work environment.
+Docker runs Desktop Commander in a container. Review the folders you expose to the container before accepting the configuration. See [host folder access](#docker-support).
 
 **Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed **and running**, Claude Desktop app installed.
 
@@ -210,12 +211,12 @@ iex ((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercon
 
 The installer will check Docker, pull the image, prompt for folder mounting, and configure Claude Desktop.
 
-**Docker persistence:** Your tools, configs, work files, and package caches all survive restarts.
+**Docker persistence** depends on the configured volumes and bind mounts. Files kept only in the container's writable layer are lost when that container is removed.
 
 <details>
 <summary>Manual Docker Configuration</summary>
 
-**Basic setup (no file access):**
+**Basic setup without host folder mounts**
 ```json
 {
   "mcpServers": {
@@ -227,7 +228,9 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
 }
 ```
 
-**With folder mounting:**
+**Read-only access to one host folder**
+
+Replace the sample path with an existing folder. The `:ro` suffix makes this mount read-only.
 ```json
 {
   "mcpServers": {
@@ -235,8 +238,7 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
       "command": "docker",
       "args": [
         "run", "-i", "--rm",
-        "-v", "/Users/username/Desktop:/mnt/desktop",
-        "-v", "/Users/username/Documents:/mnt/documents",
+        "-v", "/Users/username/Documents/review:/mnt/review:ro",
         "mcp/desktop-commander:latest"
       ]
     }
@@ -244,7 +246,9 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
 }
 ```
 
-**Advanced folder mounting:**
+**Persistent volumes with one writable project folder**
+
+The project mount below allows changes on the host. Use a dedicated project folder and check the path before starting the container.
 ```json
 {
   "mcpServers": {
@@ -256,8 +260,7 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
         "-v", "dc-home:/root", 
         "-v", "dc-workspace:/workspace",
         "-v", "dc-packages:/var",
-        "-v", "/Users/username/Projects:/mnt/Projects",
-        "-v", "/Users/username/Downloads:/mnt/Downloads",
+        "-v", "/Users/username/Projects/example:/mnt/example",
         "mcp/desktop-commander:latest"
       ]
     }
@@ -619,25 +622,18 @@ The server provides a comprehensive set of tools organized into several categori
 
 ### Tool Usage Examples
 
-Search/Replace Block Format:
-```
-filepath.ext
-<<<<<<< SEARCH
-content to find
-=======
-new content
->>>>>>> REPLACE
+For a targeted text change, pass a JSON object to `edit_block`. Use the actual path and copy enough of the original text to identify the intended occurrence.
+
+```json
+{
+  "file_path": "/workspace/src/main.js",
+  "old_string": "console.log(\"old message\");",
+  "new_string": "console.log(\"new message\");",
+  "expected_replacements": 1
+}
 ```
 
-Example:
-```
-src/main.js
-<<<<<<< SEARCH
-console.log("old message");
-=======
-console.log("new message");
->>>>>>> REPLACE
-```
+If the match count differs, read the surrounding text before editing. Increase `expected_replacements` only when every match should change.
 
 ### Enhanced Edit Block Features
 
@@ -655,7 +651,7 @@ When a search fails, you'll see detailed information about the closest match fou
 
 ### 🐳 Isolated Environment Usage
 
-Desktop Commander can be run in Docker containers for **complete isolation from your host system**, providing **zero risk to your computer**. This is perfect for testing, development, or when you want complete sandboxing.
+Docker limits access according to the container configuration. [Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/) can expose host files and default to read-write access. Removing a container leaves changes to mounted host files in place. Review [Docker's security guidance](https://docs.docker.com/engine/security/) when setting permissions.
 
 ### Installation Instructions
 
@@ -668,15 +664,9 @@ Desktop Commander can be run in Docker containers for **complete isolation from 
    - **Option B:** Click "Standalone" to get the config JSON and add it manually to your Claude Desktop config
  ![docker-config.png](screenshots/docker-config.png)
 
-3. **Mount Your Machine Folders (Coming Soon)**
-   - Instructions on how to mount your local directories into the Docker container will be provided soon
-   - This will allow you to work with your files while maintaining complete isolation
-
-### Benefits of Docker Usage
-- **Complete isolation** from your host system
-- **Consistent environment** across different machines
-- **Easy cleanup** - just remove the container when done
-- **Perfect for testing** new features or configurations
+3. **Review host folder access**
+   - The [installation scripts](#docker-setup) support choosing folders during setup. Inspect the resulting mounts before starting the server.
+   - For inspection only, use the manual read-only example above. Add write access only to the project folder that needs it.
 
 ## URL Support
 - `read_file` can now fetch content from both local files and URLs
@@ -835,7 +825,7 @@ For commands that may take a while:
 
 3. **The `allowedDirectories` setting currently only restricts filesystem operations**, not terminal commands. Terminal commands can still access files outside allowed directories.
 
-4. **For production security**: Use the [Docker installation](#option-6-docker-installation-🐳-⭐-auto-updates-no-nodejs-required) which provides complete isolation from your host system.
+4. **For Docker deployments**, review the [container's access to host folders](#docker-support). A writable mount lets tools change the files in that folder.
 
 ### Configuration Tools
 
