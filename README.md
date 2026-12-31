@@ -754,7 +754,7 @@ npm run logs:export -- --format json --output analysis.json
 npm run logs:clear
 ```
 
-For detailed documentation on these scripts, see [scripts/README.md](scripts/README.md).
+For the available options, see the scripts for [viewing](scripts/view-fuzzy-logs.js), [analysis](scripts/analyze-fuzzy-logs.js), [export](scripts/export-fuzzy-logs.js) and [clearing](scripts/clear-fuzzy-logs.js) logs. Use `npm run logs:view -- --help` to see the viewer options.
 
 ## Fuzzy Search Logs
 
@@ -902,7 +902,7 @@ By default, Desktop Commander shows helpful onboarding prompts to new users (tho
 node dist/index.js --no-onboarding
 
 # Or if using npm scripts
-npm run start:no-onboarding
+npm start -- --no-onboarding
 
 # For npx installations, modify your claude_desktop_config.json:
 {
@@ -929,25 +929,15 @@ The server will log when onboarding is disabled: `"Onboarding disabled via --no-
 
 ## Using Different Shells
 
-You can specify which shell to use for command execution:
+Pass the command and a timeout in milliseconds to `start_process`. Omit `shell` to use the configured default. These examples show tool arguments for a Unix host with the specified shells installed.
 
 ```javascript
-// Using default shell (bash or system default)
-execute_command({ "command": "echo $SHELL" })
-
-// Using zsh specifically
-execute_command({ "command": "echo $SHELL", "shell": "/bin/zsh" })
-
-// Using bash specifically
-execute_command({ "command": "echo $SHELL", "shell": "/bin/bash" })
+start_process({ "command": "pwd", "timeout_ms": 5000 })
+start_process({ "command": "pwd", "shell": "/bin/zsh", "timeout_ms": 5000 })
+start_process({ "command": "pwd", "shell": "/bin/bash", "timeout_ms": 5000 })
 ```
 
-This allows you to use shell-specific features or maintain consistent environments across commands.
-
-1. `execute_command` returns after timeout with initial output
-2. Command continues in background
-3. Use `read_output` with PID to get new output
-4. Use `force_terminate` to stop if needed
+Check the returned state. A finished process needs no follow-up. If the process is still running, use `read_process_output` with its returned `pid` to collect new output. Use `interact_with_process` for interactive input. Use `force_terminate` only to stop your own running session.
 
 ## Debugging
 
