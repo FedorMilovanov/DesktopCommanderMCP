@@ -78,6 +78,7 @@ function makeClient(rows, hooks = {}) {
       lt(key, value) { ltFilters[key] = value; return builder; },
       order() { return builder; },
       limit(value) { limitValue = value; return builder; },
+      abortSignal(signal) { assert.ok(signal instanceof AbortSignal); return builder; },
       then(resolve, reject) { return execute().then(resolve, reject); },
     };
     return builder;
@@ -178,7 +179,12 @@ async function runTests() {
     rc.channel = { state: 'joined' };
     rc.channelReady = true;
     rc.localExecutorProbe = () => true;
-    rc.client = { from: () => ({ select: () => ({ eq: () => ({ eq: () => ({ lt: () => ({ order: () => ({ limit: () => ({ then: (resolve, reject) => reject(new Error('scan failed')) }) }) }) }) }) }) }) };
+    const query = {
+      select() { return this; }, eq() { return this; }, lt() { return this; },
+      order() { return this; }, limit() { return this; },
+      abortSignal() { return Promise.reject(new Error('scan failed')); },
+    };
+    rc.client = { from: () => query };
 
     await rc.recoverStaleExecutingCalls();
   }

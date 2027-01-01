@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { startHealth } from './recovery-health.js';
 import { ChannelUnreachableError, RemoteChannel, observeServerDate, type AuthSession } from './remote-channel.js';
 import { DeviceAuthenticator } from './device-authenticator.js';
 import { DesktopCommanderIntegration } from './desktop-commander-integration.js';
@@ -514,6 +515,13 @@ export class MCPDevice {
         return true;
     }
 
+    private stopHealth?: () => void;
+
+    monitorHealth() {
+        this.stopHealth ??= startHealth(this.configPath, () => this.remoteChannel.health(),
+            async () => !this.isShuttingDown && !!this.instanceLease && this.instanceLease.isOwner());
+    }
+
     private async hasInstanceOwnership(): Promise<boolean> {
         if (this.instanceDenied || this.instanceLost) return false;
         if (!this.instanceLease) return true; // Direct method callers/tests without start retain their prior behavior.
@@ -909,6 +917,7 @@ export class MCPDevice {
         }
 
         this.isShuttingDown = true;
+        this.stopHealth?.();
         console.log('\n🛑 Shutting down device...');
         console.debug('[DEBUG] Shutdown initiated for device:', this.deviceId);
 

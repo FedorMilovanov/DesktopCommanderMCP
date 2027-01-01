@@ -12,6 +12,7 @@
  * never overwrite a terminal row.
  */
 
+import { readSnapshot } from '../dist/remote-device/windows-journal.js';
 import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
@@ -49,6 +50,7 @@ function makeClient({ rows = [], onUpdate, staleSelects = 0 } = {}) {
       select(columns) { mode = 'select'; selectColumns = columns; return builder; },
       update(values, updateOptions) { mode = 'update'; payload = values; options = updateOptions; return builder; },
       eq(key, value) { filters[key] = value; return builder; },
+      abortSignal(signal) { assert.ok(signal instanceof AbortSignal); return builder; },
       then(resolve, reject) {
         if (mode === 'update') {
           const attempt = calls.filter((call) => call.mode === 'update').length + 1;
@@ -143,7 +145,8 @@ async function runTests() {
     assert.equal(await rc.updateCallResult('never-landed', 'completed', { ok: true }), 'confirmed');
     const updates = client.calls.filter((call) => call.mode === 'update');
     assert.equal(updates.length, 2, 'exactly one retry');
-    assert.equal(updates[0].filters.status, undefined, 'the first attempt is the ordinary write');
+    assert.equal(updates[0].filters.status, 'executing', 'the first write must also protect a terminal row');
+    assert.equal(updates[0].filters.device_id, DEVICE_ID);
     assert.equal(updates[1].filters.status, 'executing');
     assert.deepEqual(updates[1].payload.result, { ok: true }, 'the retry carries the same result');
   }
@@ -495,7 +498,7 @@ async function runTests() {
     before.resultWriteRetryDelaysMs = [60_000, 240_000, 900_000];
 
     assert.equal(await before.updateCallResult('restart-rescue', 'completed', { ok: true }), 'unknown');
-    const journaled = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+    const journaled = readSnapshot(fs.readFileSync(journalPath, 'utf8'));
     assert.equal(journaled.entries.length, 1, 'the pending retry must be journaled when scheduled');
     assert.equal(journaled.entries[0].callId, 'restart-rescue');
     assert.deepEqual(journaled.entries[0].result, { ok: true });
@@ -512,12 +515,12 @@ async function runTests() {
     const after = makeRemoteChannel(liveClient, journalPath);
     let executions = 0;
     after.onToolCall = () => { executions++; };
-    after.flushPendingResultRetries(); // startup: restore + flush
+    await after.flushPendingResultRetries(); // startup: restore + flush
     await sleep(200);
     assert.equal(rows[0].status, 'completed', 'the restored retry must land the computed result after restart');
     assert.deepEqual(rows[0].result, { ok: true });
     assert.equal(executions, 0, 'restoring a result must never re-execute the tool');
-    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 0,
+    assert.equal(readSnapshot(fs.readFileSync(journalPath, 'utf8')).entries.length, 0,
       'a landed result must leave the journal');
   }
 
@@ -553,7 +556,7 @@ async function runTests() {
     assert.equal(liveClient.calls.filter((call) => call.mode === 'update').length, 0,
       'a non-owner must not PATCH restored results');
     assert.equal(rows[0].status, 'executing');
-    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 1,
+    assert.equal(readSnapshot(fs.readFileSync(journalPath, 'utf8')).entries.length, 1,
       'fenced entries must stay journaled for the real owner');
   }
 
