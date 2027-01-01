@@ -34,7 +34,8 @@ export function writeDeviceConfig(home, config) {
 
 /** Starts a device process: `desktop-commander remote` as a service runs it */
 export function startDevice(env, args = []) {
-  const child = spawn(process.execPath, [DEVICE, ...args], {
+  const command = args.includes('--supervise') ? [path.join(PROJECT_ROOT, 'dist/index.js'), 'remote'] : [DEVICE];
+  const child = spawn(process.execPath, [...command, ...args], {
     cwd: PROJECT_ROOT,
     // Inherited by the blocking offline-update child as well as the device.
     env: { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, `--import ${SUPABASE_TRANSPORT}`].filter(Boolean).join(' ') },

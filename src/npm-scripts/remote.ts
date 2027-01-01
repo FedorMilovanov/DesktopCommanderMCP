@@ -1,3 +1,4 @@
+import { PROFILE_LOST_EXIT, superviseRemote, watchSupervisor } from '../remote-device/supervisor.js';
 import { MCPDevice, getRemoteDeviceConfigPath, logoutRemoteDevice } from '../remote-device/device.js';
 import os from 'os';
 import { captureRemote } from '../utils/capture.js';
@@ -30,6 +31,7 @@ Usage:
   desktop-commander remote [options]
 
 Options:
+  --supervise           Restart a crashed connector in this terminal (up to three retries)
   --logout              Revoke this device and remove saved credentials
   --report              Save a diagnostics zip for support, send it, and exit
                         (the device doesn't start and nothing signs in)
@@ -49,6 +51,16 @@ Note:
   --logout requires the backend to confirm device and MQTT certificate revocation.
   Saved credentials are kept on failure so you can retry. After successful logout,
   the next start requires pairing this computer again.`);
+        return;
+    }
+    if (process.argv.includes('--supervise')) {
+        const flags = process.argv.slice(3).filter(arg => arg !== '--supervise');
+        if (flags.some(arg => arg !== '--debug' && arg !== '--disable-no-sleep')) {
+            console.error('Use --supervise alone or with --debug and --disable-no-sleep.');
+            process.exitCode = 1;
+            return;
+        }
+        exitProcess(await superviseRemote(flags));
         return;
     }
     if (process.argv.includes('--logout')) {
@@ -110,6 +122,14 @@ Note:
         }
     }
 
-    const device = new MCPDevice({ persistSession, onOwnershipLost: () => exitProcess(1) });
-    if (!(await device.start())) exitProcess(1);
+    const supervised = process.argv.includes('--supervised-worker');
+    const device = new MCPDevice({
+        persistSession,
+        onOwnershipLost: () => exitProcess(supervised ? PROFILE_LOST_EXIT : 1),
+    });
+    if ((supervised && !watchSupervisor()) || !(await device.start())) {
+        exitProcess(1);
+        return;
+    }
+    if (supervised && process.connected) process.send?.('remote-started', () => {});
 }

@@ -27,6 +27,18 @@ The published package starts the official build. Its version string can match th
 npx @wonderwhy-er/desktop-commander@latest remote
 ```
 
+### Optional foreground restart
+
+To recover from a connector crash while the terminal stays open, start this fork with
+
+```bash
+node dist/index.js remote --supervise
+```
+
+The foreground launcher uses the current build. It waits for the connector to finish startup before enabling restarts. After an unexpected exit, it waits 2, 8 and 30 seconds for up to three successive attempts. Ten minutes of stable operation reset that limit. A startup failure, profile conflict, lost ownership, normal shutdown or Ctrl+C ends the run. Ctrl+C also cancels a pending restart.
+
+Keep one launcher per profile. This mode installs no background service and cannot recover if the computer or launcher stops. It monitors process exit only. The connector handles network recovery and its local MCP child itself. Use a separate normal invocation for logout, diagnostics or a session without saved credentials.
+
 ### 2. Authenticate
 
 On first run, Desktop Commander starts an OAuth device-authorization flow:
@@ -145,7 +157,7 @@ credentials to an unverified backend; revoke it from the original dashboard.
 To require browser authorization on every start, run:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --no-persist-session
+node dist/index.js remote --no-persist-session
 ```
 
 ## Stop, logout, revoke, or disconnect
@@ -164,7 +176,7 @@ These actions affect different parts of the Remote MCP connection:
 Run:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --logout
+node dist/index.js remote --logout
 ```
 
 Logout calls `POST /device/revoke` using the saved session. The backend revokes the
@@ -189,7 +201,7 @@ before this version of the desktop logout is released.
 Show the built-in help:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --help
+node dist/index.js remote --help
 ```
 
 The `-h` alias is also supported.
@@ -206,18 +218,18 @@ Common examples:
 
 ```bash
 # Start normally
-npx @wonderwhy-er/desktop-commander@latest remote
+node dist/index.js remote
 
 # Start with verbose diagnostics
-npx @wonderwhy-er/desktop-commander@latest remote --debug
+node dist/index.js remote --debug
 ```
 
 ```bash
 # Start without saving/reusing the session
-npx @wonderwhy-er/desktop-commander@latest remote --no-persist-session
+node dist/index.js remote --no-persist-session
 
 # Revoke this device and remove saved credentials
-npx @wonderwhy-er/desktop-commander@latest remote --logout
+node dist/index.js remote --logout
 ```
 
 ### Sleep behavior on macOS
@@ -225,7 +237,7 @@ npx @wonderwhy-er/desktop-commander@latest remote --logout
 By default, the Remote Device uses macOS `caffeinate` while it is running so the machine does not go to sleep and unexpectedly become unavailable. To disable that behavior:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --disable-no-sleep
+node dist/index.js remote --disable-no-sleep
 ```
 
 ## Troubleshooting
@@ -239,7 +251,7 @@ Use the verification URL and code printed in the terminal. The OAuth device flow
 Make sure the terminal running the Remote Device is still open. Restart:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote
+node dist/index.js remote
 ```
 
 A normal restart reuses saved credentials. If the device authorization was revoked or is no longer valid, the CLI will require authorization again.
@@ -249,7 +261,7 @@ A normal restart reuses saved credentials. If the device authorization was revok
 Revoke this device and remove its saved credentials:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --logout
+node dist/index.js remote --logout
 ```
 
 Successful logout also revokes the old device and its MQTT certificates; pair again on the next start.
@@ -259,7 +271,7 @@ Successful logout also revokes the old device and its MQTT certificates; pair ag
 Start with verbose logging:
 
 ```bash
-npx @wonderwhy-er/desktop-commander@latest remote --debug
+node dist/index.js remote --debug
 ```
 
 ### My AI client cannot reach the device
@@ -297,7 +309,7 @@ Or run it with automatic restart during development:
 npm run device:start:dev
 ```
 
-These contributor commands are separate from the recommended end-user command, `npx @wonderwhy-er/desktop-commander@latest remote`.
+For normal use, start the tested build with `node dist/index.js remote`.
 
 ## Security and history
 
