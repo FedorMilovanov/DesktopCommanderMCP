@@ -19,7 +19,7 @@ If the AI client should never be able to reach the rest of your machine, that gu
 | Allowed directories | Reduce accidental file access | No |
 | Command blocklist | Reduce accidental execution | No |
 | Symlink traversal prevention | Block a class of accidental path escapes | No |
-| Docker / VM isolation | Contain the tool to an isolated environment | Yes |
+| Docker / VM isolation | Limit access to the host | Depends on configuration and shared resources |
 
 Terminal command execution is a first-class feature. Because it can launch arbitrary programs, path-based and command-based restrictions can be circumvented by design — for example via shell substitution, absolute paths, or invoking another interpreter. These controls are advisory: they make common mistakes less likely; they are not a boundary against a client that is actively trying to escape them.
 
@@ -27,8 +27,10 @@ Terminal command execution is a first-class feature. Because it can launch arbit
 
 For any workload where the AI client must not access the wider machine, run Desktop Commander inside an isolated environment:
 
-- **Docker** with selective folder mounting (see the [Docker installation section](README.md#option-6-docker-installation-🐳-⭐-auto-updates-no-nodejs-required))
+- **Docker** with selective folder mounting (see the [Docker installation section](README.md#docker-setup))
 - A **virtual machine**, dev container, or a separate/dedicated workstation
+
+Review every shared directory. [Docker bind mounts](https://docs.docker.com/engine/storage/bind-mounts/) allow writes by default. Use a read-only mount for inspection. Removing a container leaves changes to host files in place.
 
 Additional practical steps:
 

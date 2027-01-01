@@ -31,9 +31,9 @@ This document provides answers to the most commonly asked questions about Claude
   - [Does Claude save temporary files when running code?](#does-claude-save-temporary-files-when-running-code)
   - [What programming languages can Claude run interactively?](#what-programming-languages-can-claude-run-interactively)
   - [Can Claude handle multi-step operations?](#can-claude-handle-multi-step-operations)
-  - [How does it handle file editing?](#how-does-it-handle-file-editing)
+  - [How does it handle file editing?](#how-does-it-handle-file-editing-and-url-content)
   - [Can it help me understand complex codebases?](#can-it-help-me-understand-complex-codebases)
-  - [How does it handle long-running commands?](#how-does-it-handle-long-running-commands)
+  - [How does it handle long-running commands?](#how-does-it-handle-long-running-commands-and-searches)
   - [Can I use it for non-coding tasks?](#can-i-use-it-for-non-coding-tasks)
   - [How does Desktop Commander collect feedback and usage data?](#how-does-desktop-commander-collect-feedback-and-usage-data)
   - [Can I disable the new usage analytics?](#can-i-disable-the-new-usage-analytics)
@@ -74,14 +74,7 @@ Claude Desktop Commander is an MCP (Model Context Protocol) tool that allows Cla
 
 ### How does it differ from coding tools like Cursor or Windsurf?
 
-Unlike tools like Cursor or Windsurf which are primarily designed as coding IDEs, Claude Desktop Commander works with Claude to provide a more flexible, solution-centric approach. It's not confined to a coding box - it can handle coding tasks but also excels at exploring codebases, drawing diagrams, running automation processes, and working with multiple projects simultaneously.
-
-The main differences:
-- Claude reads full files during exploration, ensuring it captures the complete structure
-- Coding tools like Windsurf & Cursor chunk and index files, sometimes missing key relationships
-- Claude generates and displays diagrams directly in chat
-- Claude Desktop Commander allows you to work across your entire system, not just within coding environments
-- Claude lets you execute the changes in one go, rather than requiring constant review and approval
+Desktop Commander exposes file and process tools through MCP. You can use those tools from compatible clients, including editors. Check the client’s confirmation settings, permissions and the range returned by each file read. A single call may return only part of a file.
 
 ### What is an MCP?
 
@@ -95,74 +88,29 @@ No, Claude Desktop Commander is an independent, open-source project developed by
 
 ### How much does it cost to use Claude Desktop Commander?
 
-Claude Desktop Commander itself is free and open-source. However, to use it, you need a Claude Pro subscription, which costs $20/month. There are no additional charges beyond this subscription fee.
+The local server is [MIT licensed](LICENSE). Client subscriptions, model usage and optional external services have their own terms. Check the current plan in the client you use.
 
 ### How does the pricing compare to Claude Code or other AI coding tools?
 
-Claude Desktop Commander with Claude Pro is generally more cost-effective than alternatives:
-- It costs a flat $20/month (Claude Pro subscription)
-- Claude Code uses an API with per-token pricing, which users report can quickly become expensive (some report spending hundreds of dollars)
-- Tools like Cursor or Windsurf have their own subscription costs that may be in addition to other AI services
-
-Many users find the flat fee approach more predictable and often more affordable for regular usage.
+Compare the plan and authentication method you actually use. Include usage limits, any metered API requests and services called by your commands. A single subscription price cannot predict those costs.
 
 ### Do I need API credits to use this tool?
 
-No. Claude Desktop Commander works with the Claude Desktop application's standard Pro subscription, not with API calls. You won't incur additional costs beyond the Claude Pro subscription fee.
+The local file and process tools do not require a separate model API key. The MCP client or a service called by a command may require credentials and charge for usage.
 
 ## Installation & Setup
 
 ### What are the prerequisites for using Claude Desktop Commander?
 
-You'll need:
-- Node.js version 22.12 or higher installed on your system
-- Claude Desktop installed and running
-- A Claude Pro subscription ($20/month)
+Use an MCP client that allows local servers. For the Node.js installation, [package.json](package.json) requires Node.js 22.12.0 or later. Check [Claude Desktop settings](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop) if you use that client. For Docker, see the [container instructions](README.md#docker-setup).
 
 ### How do I install Claude Desktop Commander?
 
-There are several ways to install:
-
-**Option 1: Via Smithery**
-```bash
-npx -y @smithery/cli install @wonderwhy-er/desktop-commander --client claude
-```
-
-**Option 2: Direct installation**
-```bash
-npx @wonderwhy-er/desktop-commander setup
-```
-
-**Option 3: Manual configuration**
-Add the MCP server to your claude_desktop_config.json (on Mac, found at ~/Library/Application\ Support/Claude/claude_desktop_config.json):
-```json
-{
-  "mcpServers": {
-    "desktop-commander": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@wonderwhy-er/desktop-commander@latest"
-      ]
-    }
-  }
-}
-```
-
-**Option 4: Local installation**
-```bash
-git clone https://github.com/wonderwhy-er/ClaudeComputerCommander.git
-cd ClaudeComputerCommander
-npm run setup
-```
-
-After installation, restart Claude Desktop to see the new tools.
+Use the [local checkout instructions](README.md#local-checkout) to run this fork. For upstream packages and hosted installers, choose a method in the [installation guide](README.md#how-to-install). Check the server command configured in your client before testing.
 
 ### How do I update to the latest version?
 
-In most cases, simply restarting Claude should be enough, as it uses npx which checks for and installs new versions automatically. If you're having issues, you can run the installation command again, which will update to the latest version.
-
-Make sure you have Node.js version 22.12 or higher installed, as older versions may cause issues with the update process.
+Follow the [update guide for your installation](README.md#checking-for-updates). Check the configured package version, Git revision or Docker image and any persistent system volume.
 
 ### Which operating systems does it support?
 
@@ -239,31 +187,11 @@ Yes! Claude can start a program (like SSH or database connection) and send multi
 
 ### How does it handle file editing and URL content?
 
-Claude Desktop Commander provides two main approaches to file editing and supports URL content:
+For text edits, read the surrounding lines and use [the `edit_block` example](README.md#tool-usage-examples). Supply `file_path`, `old_string` and `new_string`. Verify the number of matches before changing `expected_replacements`.
 
-1. **Surgical text replacements (`edit_block`):**
-   - Best for small changes (<20% of file size)
-   - More precise and less likely to introduce errors
-   - Uses a special format to identify text to replace:
-   ```
-   filepath.ext
-   <<<<<<< SEARCH
-   existing code to replace
-   =======
-   new code to insert
-   >>>>>>> REPLACE
-   ```
+For a complete file, `write_file` defaults to `rewrite`. Use `mode: "append"` only when adding content at the end. A failed text match calls for a fresh read before choosing how to edit.
 
-2. **Complete file rewrites (`write_file`):**
-   - Best for large changes (>20% of file size) or when edit_block fails
-   - Replaces the entire content of a file
-
-3. **URL content retrieval (`read_file` with `isUrl: true`):**
-   - Fetch content from web resources
-   - Supports both text and image content from URLs
-   - Uses a 30-second timeout to prevent hanging on slow connections
-
-It also supports pattern-based replacements across multiple files.
+For URL content, see [URL support](README.md#url-support).
 
 ### Can it help me understand complex codebases?
 
@@ -279,20 +207,9 @@ This makes it particularly useful for onboarding to new projects or reviewing un
 
 ### How does it handle long-running commands and searches?
 
-Claude Desktop Commander has a sophisticated system for managing commands and operations that may take a while to complete:
+Use `start_process` and keep its `pid`. The process can continue after the call returns. Follow the [completion and output checks](README.md#handling-long-running-commands) before treating a command as successful.
 
-1. The `execute_command` function returns after a timeout with initial output
-2. The command continues running in the background
-3. You can use `read_output` with the PID to get new output as it becomes available
-4. You can use `force_terminate` to stop the command if needed
-
-For search operations:
-1. `start_search` begins a streaming search and returns immediately with a session ID
-2. `get_more_search_results` retrieves results progressively with pagination support
-3. `stop_search` allows you to cancel long-running searches
-4. Search sessions auto-cleanup after 5 minutes if not stopped manually
-
-This allows Claude to manage processes that would normally exceed conversation timeouts, such as video encoding, large file operations, complex builds, or extensive searches.
+Search uses a session ID. Keep the ID from `start_search`, page through `get_more_search_results`, and use `stop_search` to cancel an active search. The [search manager](src/search-manager.ts) periodically removes completed sessions that have gone unread for more than five minutes.
 
 ### Can I use it for non-coding tasks?
 
@@ -343,18 +260,17 @@ This will stop Desktop Commander from showing feedback prompts while keeping all
 
 ### Does Desktop Commander work in Docker containers?
 
-Yes! Desktop Commander can be run in Docker containers for **complete isolation from your host system**, providing **zero risk to your computer**. This is perfect for testing, development, or when you want complete sandboxing.
+Yes. The [Docker examples](README.md#docker-setup) show how to run with no host folder, read-only access or a writable project folder. Choose the narrowest access that supports the task.
 
 **Installation:**
 1. Install Docker for Windows/Mac from [docker.com](https://www.docker.com/products/docker-desktop/)
 2. Visit: https://hub.docker.com/mcp/server/desktop-commander/manual
 3. Choose Claude Desktop or other client you are using and copy the provided MCP toolkit commands to terminal or click "Standalone" to get the config JSON for your client
 
-**Benefits:**
-- Complete isolation from your host system
-- No risk to your computer or files
-- Consistent environment across different machines
-- Easy cleanup - just remove the container when done
+**Before you start**
+
+- Review each mount. A writable bind mount lets the container change or delete files on the host.
+- Removing the container leaves changes to mounted folders and named volumes in place.
 
 ### Can I read files from the end like Unix tail?
 
@@ -401,11 +317,11 @@ Claude Desktop Commander has known security limitations:
 - Command blocking can be bypassed via command substitution and absolute paths  
 - Claude can only perform actions that your user account has permission to do
 
-> **For production use requiring security**: Use the [Docker installation](#option-6-docker-installation-🐳-⭐-auto-updates-no-nodejs-required) with selective folder mounting for complete isolation from your host system.
+> Review the [security model](SECURITY.md) and [Docker setup](README.md#docker-setup) before granting access to host folders.
 
 ### Can I control which directories Claude can access?
 
-Directory access controls exist but have known bypass vulnerabilities. For secure usage, we recommend the Docker installation which provides complete isolation with controlled folder mounting.
+Use the directory settings to reduce accidental file access. For stronger isolation, limit access at the operating system or container level. Keep private folders outside the mounted paths.
 
 ### What commands are blocked by default?
 
@@ -556,7 +472,7 @@ Tools like Cline are great options that integrate directly with VSCode. The main
 **Claude Desktop Commander:**
 - Works across your entire system, not just within the editor
 - Can handle automation, terminal commands, and long-running processes
-- Fixed cost with Claude Pro subscription
+- Client and model costs depend on your setup
 - More flexible approach not tied to a specific editor
 - Better for tasks beyond just coding
 

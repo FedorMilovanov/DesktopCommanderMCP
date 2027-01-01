@@ -11,7 +11,7 @@
 [![Discord](https://img.shields.io/badge/Join%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/kQ27sNnZr7)
 
 
-Work with code and text, run processes, and automate tasks, going far beyond other AI editors - while using host client subscriptions instead of API token costs.
+Work with code and text, run processes, and automate tasks through an MCP client. See [costs and client requirements](FAQ.md#cost--value).
 
 <a href="https://glama.ai/mcp/servers/zempur9oh4">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/zempur9oh4/badge" alt="Desktop Commander MCP" />
@@ -24,13 +24,13 @@ Work with code and text, run processes, and automate tasks, going far beyond oth
 - [Usage](#usage)
 - [File Preview UI & Markdown Editor](#file-preview-ui--markdown-editor)
 - [Handling Long-Running Commands](#handling-long-running-commands)
-- [Work in Progress and TODOs](#roadmap)
+- [Checking for updates](#checking-for-updates)
 - [Sponsors and Supporters](#support-desktop-commander)
 - [Website](#website)
 - [Media](#media)
 - [Testimonials](#testimonials)
 - [Frequently Asked Questions](#frequently-asked-questions)
-- [Contributing](#contributing)
+- [Security policy](SECURITY.md)
 - [License](#license)
 
 All of your AI development tools in one place.
@@ -78,9 +78,11 @@ Execute long-running terminal commands on your computer and manage processes thr
 - Safety guardrails (not a sandbox — see [SECURITY.md](SECURITY.md)):
   - Symlink traversal prevention on file operations
   - Command blocklist for accidental execution
-  - [Docker isolation](#option-6-docker-installation--auto-updates-no-nodejs-required) for complete isolation
+  - [Docker setup](#docker-setup) and host folder permissions
 
 ## How to install
+
+To run this fork, use the [local checkout](#local-checkout) and verify that the client launches `dist/index.js` from that checkout. The package, hosted installers and Docker image below follow upstream distribution channels. Installing one of them does not establish that a change in this fork is running.
 
 For ChatGPT, Claude web, and other remote clients, see the [Remote device launchers](scripts/remote/README.md). They install Node.js when missing and run Desktop Commander Remote on macOS, Linux, or Windows.
 
@@ -88,10 +90,10 @@ For ChatGPT, Claude web, and other remote clients, see the [Remote device launch
 
 Desktop Commander offers multiple installation methods for Claude Desktop.
 
-> **📋 Update & Uninstall Information:** Options 1, 2, 3, 4, and 6 have automatic updates. Option 5 requires manual updates. See below for details.
+> Check [how updates work](#checking-for-updates) for your installation before relying on a fix.
 
 <details>
-<summary><b>Option 1: Install through npx ⭐ Auto-Updates (Requires Node.js)</b></summary>
+<summary><b>Option 1: Install through npx (Requires Node.js)</b></summary>
 
 Just run this in terminal:
 ```
@@ -109,28 +111,26 @@ npx @wonderwhy-er/desktop-commander@latest setup --debug
 
 Restart Claude if running.
 
-**✅ Auto-Updates:** Yes - automatically updates when you restart Claude  
 **🔄 Manual Update:** Run the setup command again  
 **🗑️ Uninstall:** Run `npx @wonderwhy-er/desktop-commander@latest remove`
 
 </details>
 
 <details>
-<summary><b>Option 2: Using bash script installer (macOS) ⭐ Auto-Updates (Installs Node.js if needed)</b></summary>
+<summary><b>Option 2: Using bash script installer (macOS) (Installs Node.js if needed)</b></summary>
 
 ```
 curl -fsSL https://raw.githubusercontent.com/wonderwhy-er/DesktopCommanderMCP/refs/heads/main/install.sh | bash
 ```
 This script handles all dependencies and configuration automatically.
 
-**✅ Auto-Updates:** Yes  
 **🔄 Manual Update:** Re-run the bash installer command above  
 **🗑️ Uninstall:** Run `npx @wonderwhy-er/desktop-commander@latest remove`
 
 </details>
 
 <details>
-<summary><b>Option 3: Installing via Smithery ⭐ Auto-Updates (Requires Node.js)</b></summary>
+<summary><b>Option 3: Installing via Smithery (Requires Node.js)</b></summary>
 
 1. **Visit:** https://smithery.ai/server/@wonderwhy-er/desktop-commander
 2. **Login to Smithery** if you haven't already
@@ -138,13 +138,12 @@ This script handles all dependencies and configuration automatically.
 4. **Install with the provided key** that appears after selecting your client
 5. **Restart Claude Desktop**
 
-**✅ Auto-Updates:** Yes - automatically updates when you restart Claude  
 **🔄 Manual Update:** Visit the Smithery page and reinstall  
 
 </details>
 
 <details>
-<summary><b>Option 4: Add to claude_desktop_config manually ⭐ Auto-Updates (Requires Node.js)</b></summary>
+<summary><b>Option 4: Add to claude_desktop_config manually (Requires Node.js)</b></summary>
 
 Add this entry to your claude_desktop_config.json:
 
@@ -167,17 +166,17 @@ Add this entry to your claude_desktop_config.json:
 ```
 Restart Claude if running.
 
-**✅ Auto-Updates:** Yes - automatically updates when you restart Claude  
 **🔄 Manual Update:** Run the setup command again  
 **🗑️ Uninstall:** Run `npx @wonderwhy-er/desktop-commander@latest remove` or remove the entry from your claude_desktop_config.json
 
 </details>
 
+<a name="local-checkout"></a>
 <details>
 <summary><b>Option 5: Checkout locally ❌ Manual Updates (Requires Node.js)</b></summary>
 
 ```bash
-git clone https://github.com/wonderwhy-er/DesktopCommanderMCP.git
+git clone https://github.com/FedorMilovanov/DesktopCommanderMCP.git
 cd DesktopCommanderMCP
 npm run setup
 ```
@@ -191,10 +190,11 @@ The setup command will install dependencies, build the server, and configure Cla
 
 </details>
 
+<a name="docker-setup"></a>
 <details>
-<summary><b>Option 6: Docker Installation 🐳 ⭐ Auto-Updates (No Node.js Required)</b></summary>
+<summary><b>Option 6: Docker Installation 🐳 (No Node.js Required)</b></summary>
 
-Perfect for users who want isolation or don't have Node.js installed. Runs in a sandboxed Docker container with a persistent work environment.
+The commands below download and execute upstream scripts. Review them before running them. In the [shell](install-docker.sh) and [PowerShell](install-docker.ps1) scripts in this checkout, pressing Enter at the folder prompt accepts read-write access to the whole home folder. To limit access, choose custom setup and decline the home folder, or use one of the manual configurations below. Check [host folder access](#docker-support) before starting the server.
 
 **Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed **and running**, Claude Desktop app installed.
 
@@ -210,12 +210,12 @@ iex ((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercon
 
 The installer will check Docker, pull the image, prompt for folder mounting, and configure Claude Desktop.
 
-**Docker persistence:** Your tools, configs, work files, and package caches all survive restarts.
+**Docker persistence** depends on the configured volumes and bind mounts. Files kept only in the container's writable layer are lost when that container is removed.
 
 <details>
 <summary>Manual Docker Configuration</summary>
 
-**Basic setup (no file access):**
+**Basic setup without host folder mounts**
 ```json
 {
   "mcpServers": {
@@ -227,7 +227,9 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
 }
 ```
 
-**With folder mounting:**
+**Read-only access to one host folder**
+
+Replace the sample path with an existing folder. The `:ro` suffix makes this mount read-only.
 ```json
 {
   "mcpServers": {
@@ -235,8 +237,7 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
       "command": "docker",
       "args": [
         "run", "-i", "--rm",
-        "-v", "/Users/username/Desktop:/mnt/desktop",
-        "-v", "/Users/username/Documents:/mnt/documents",
+        "-v", "/Users/username/Documents/review:/mnt/review:ro",
         "mcp/desktop-commander:latest"
       ]
     }
@@ -244,7 +245,9 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
 }
 ```
 
-**Advanced folder mounting:**
+**Persistent volumes with one writable project folder**
+
+The project mount below allows changes on the host. Use a dedicated project folder and check the path before starting the container.
 ```json
 {
   "mcpServers": {
@@ -256,8 +259,7 @@ The installer will check Docker, pull the image, prompt for folder mounting, and
         "-v", "dc-home:/root", 
         "-v", "dc-workspace:/workspace",
         "-v", "dc-packages:/var",
-        "-v", "/Users/username/Projects:/mnt/Projects",
-        "-v", "/Users/username/Downloads:/mnt/Downloads",
+        "-v", "/Users/username/Projects/example:/mnt/example",
         "mcp/desktop-commander:latest"
       ]
     }
@@ -291,15 +293,11 @@ $script = (New-Object System.Net.WebClient).DownloadString('https://raw.githubus
 $script = (New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/wonderwhy-er/DesktopCommanderMCP/refs/heads/main/install-docker.ps1'); & ([ScriptBlock]::Create("$script")) -Help
 ```
 
-**Troubleshooting:** Reset and reinstall from scratch:
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/wonderwhy-er/DesktopCommanderMCP/refs/heads/main/install-docker.sh) --reset && bash <(curl -fsSL https://raw.githubusercontent.com/wonderwhy-er/DesktopCommanderMCP/refs/heads/main/install-docker.sh)
-```
+**Troubleshooting.** Check status first. Reset removes persistent data. Back up anything you need before using it.
 
 </details>
 
-**✅ Auto-Updates:** Yes - `latest` tag automatically gets newer versions  
-**🔄 Manual Update:** `docker pull mcp/desktop-commander:latest` then restart Claude  
+The manual configurations use the [default Docker pull policy](https://docs.docker.com/reference/cli/docker/container/run/#pull). A cached image tagged `latest` can stay in use across restarts. For an image-only installation, run `docker pull mcp/desktop-commander:latest` and recreate the container. If `dc-system` is mounted at `/usr`, the installed files live in that volume. Check which containers use it before running the installer’s volume update, which can stop those containers.
 
 </details>
 
@@ -483,10 +481,13 @@ On first run, complete browser authentication, then connect your AI at **[mcp.de
 
 ## Updating & Uninstalling Desktop Commander
 
-### Automatic Updates (Options 1, 2, 3, 4 & 6)
-**Options 1 (npx), Option 2 (bash installer), 3 (Smithery), 4 (manual config), and 6 (Docker)** automatically update to the latest version whenever you restart Claude. No manual intervention needed.
+### Checking for updates
 
-### Manual Updates (Option 5)
+For Options 1–4, check the package version or command configured by the installer or client. A pinned version stays pinned until you change it.
+
+### Manual Updates
+
+- **Option 6 (Docker)** follows the [image and volume update instructions](#docker-setup).
 - **Option 5 (local checkout):** `cd DesktopCommanderMCP && git pull && npm run setup`
 
 ### Uninstalling Desktop Commander
@@ -619,25 +620,18 @@ The server provides a comprehensive set of tools organized into several categori
 
 ### Tool Usage Examples
 
-Search/Replace Block Format:
-```
-filepath.ext
-<<<<<<< SEARCH
-content to find
-=======
-new content
->>>>>>> REPLACE
+For a targeted text change, pass a JSON object to `edit_block`. Use the actual path and copy enough of the original text to identify the intended occurrence.
+
+```json
+{
+  "file_path": "/workspace/src/main.js",
+  "old_string": "console.log(\"old message\");",
+  "new_string": "console.log(\"new message\");",
+  "expected_replacements": 1
+}
 ```
 
-Example:
-```
-src/main.js
-<<<<<<< SEARCH
-console.log("old message");
-=======
-console.log("new message");
->>>>>>> REPLACE
-```
+If the match count differs, read the surrounding text before editing. Increase `expected_replacements` only when every match should change.
 
 ### Enhanced Edit Block Features
 
@@ -655,7 +649,7 @@ When a search fails, you'll see detailed information about the closest match fou
 
 ### 🐳 Isolated Environment Usage
 
-Desktop Commander can be run in Docker containers for **complete isolation from your host system**, providing **zero risk to your computer**. This is perfect for testing, development, or when you want complete sandboxing.
+Docker limits access according to the container configuration. [Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/) can expose host files and default to read-write access. Removing a container leaves changes to mounted host files in place. Review [Docker's security guidance](https://docs.docker.com/engine/security/) when setting permissions.
 
 ### Installation Instructions
 
@@ -668,15 +662,9 @@ Desktop Commander can be run in Docker containers for **complete isolation from 
    - **Option B:** Click "Standalone" to get the config JSON and add it manually to your Claude Desktop config
  ![docker-config.png](screenshots/docker-config.png)
 
-3. **Mount Your Machine Folders (Coming Soon)**
-   - Instructions on how to mount your local directories into the Docker container will be provided soon
-   - This will allow you to work with your files while maintaining complete isolation
-
-### Benefits of Docker Usage
-- **Complete isolation** from your host system
-- **Consistent environment** across different machines
-- **Easy cleanup** - just remove the container when done
-- **Perfect for testing** new features or configurations
+3. **Review host folder access**
+   - The [installation scripts](#docker-setup) support choosing folders during setup. Inspect the resulting mounts before starting the server.
+   - For inspection only, use the manual read-only example above. Add write access only to the project folder that needs it.
 
 ## URL Support
 - `read_file` can now fetch content from both local files and URLs
@@ -754,7 +742,7 @@ npm run logs:export -- --format json --output analysis.json
 npm run logs:clear
 ```
 
-For detailed documentation on these scripts, see [scripts/README.md](scripts/README.md).
+For the available options, see the scripts for [viewing](scripts/view-fuzzy-logs.js), [analysis](scripts/analyze-fuzzy-logs.js), [export](scripts/export-fuzzy-logs.js) and [clearing](scripts/clear-fuzzy-logs.js) logs. Use `npm run logs:view -- --help` to see the viewer options.
 
 ## Fuzzy Search Logs
 
@@ -821,7 +809,11 @@ These local history files are also separate from Desktop Commander's optional te
 
 ## Handling Long-Running Commands
 
-For commands that may take a while:
+For shell commands, `timeout_ms` limits how long the call waits. The process can keep running.
+
+1. Save the `pid` from `start_process`. Use `read_process_output` with that PID to check progress and read the exit code or signal, even if the first response says the process finished.
+2. Read any remaining output before judging the result. If the buffer reports evicted lines, the earliest output is unavailable.
+3. If the process requests input, inspect the prompt before using `interact_with_process`. Use `force_terminate` only to stop your own running session.
 
 ## Configuration Management
 
@@ -835,7 +827,7 @@ For commands that may take a while:
 
 3. **The `allowedDirectories` setting currently only restricts filesystem operations**, not terminal commands. Terminal commands can still access files outside allowed directories.
 
-4. **For production security**: Use the [Docker installation](#option-6-docker-installation-🐳-⭐-auto-updates-no-nodejs-required) which provides complete isolation from your host system.
+4. **For Docker deployments**, review the [container's access to host folders](#docker-support). A writable mount lets tools change the files in that folder.
 
 ### Configuration Tools
 
@@ -902,7 +894,7 @@ By default, Desktop Commander shows helpful onboarding prompts to new users (tho
 node dist/index.js --no-onboarding
 
 # Or if using npm scripts
-npm run start:no-onboarding
+npm start -- --no-onboarding
 
 # For npx installations, modify your claude_desktop_config.json:
 {
@@ -929,25 +921,15 @@ The server will log when onboarding is disabled: `"Onboarding disabled via --no-
 
 ## Using Different Shells
 
-You can specify which shell to use for command execution:
+Pass the command and a timeout in milliseconds to `start_process`. Omit `shell` to use the configured default. These examples show tool arguments for a Unix host with the specified shells installed.
 
 ```javascript
-// Using default shell (bash or system default)
-execute_command({ "command": "echo $SHELL" })
-
-// Using zsh specifically
-execute_command({ "command": "echo $SHELL", "shell": "/bin/zsh" })
-
-// Using bash specifically
-execute_command({ "command": "echo $SHELL", "shell": "/bin/bash" })
+start_process({ "command": "pwd", "timeout_ms": 5000 })
+start_process({ "command": "pwd", "shell": "/bin/zsh", "timeout_ms": 5000 })
+start_process({ "command": "pwd", "shell": "/bin/bash", "timeout_ms": 5000 })
 ```
 
-This allows you to use shell-specific features or maintain consistent environments across commands.
-
-1. `execute_command` returns after timeout with initial output
-2. Command continues in background
-3. Use `read_output` with PID to get new output
-4. Use `force_terminate` to stop if needed
+[Check completion and read output](#handling-long-running-commands) using the returned `pid`.
 
 ## Debugging
 
@@ -1065,7 +1047,7 @@ Learn more about this project through these resources:
 [Claude Desktop Commander Video Tutorial](https://www.youtube.com/watch?v=ly3bed99Dy8) - Watch how to set up and use the Commander effectively.
 
 ### Publication at AnalyticsIndiaMag
-[![analyticsindiamag.png](testemonials%2Fanalyticsindiamag.png)
+[![analyticsindiamag.png](testemonials/analyticsindiamag.png)
 This Developer Ditched Windsurf, Cursor Using Claude with MCPs](https://analyticsindiamag.com/ai-features/this-developer-ditched-windsurf-cursor-using-claude-with-mcps/)
 
 ### Community
@@ -1115,13 +1097,13 @@ Here are answers to some common questions. For a more comprehensive FAQ, see our
 It's an MCP tool that enables Claude Desktop to access your file system and terminal, turning Claude into a versatile assistant for coding, automation, codebase exploration, and more.
 
 ### How is this different from Cursor/Windsurf?
-Unlike IDE-focused tools, Claude Desktop Commander provides a solution-centric approach that works with your entire OS, not just within a coding environment. Claude reads files in full rather than chunking them, can work across multiple projects simultaneously, and executes changes in one go rather than requiring constant review.
+Desktop Commander exposes file and process tools to an MCP client. The client controls confirmations. A file read can be partial, so check the returned range before editing.
 
 ### Do I need to pay for API credits?
-No. This tool works with Claude Desktop's standard Pro subscription ($20/month), not with API calls, so you won't incur additional costs beyond the subscription fee.
+Local file and process tools run on your machine. Check [your client, model and service costs](FAQ.md#cost--value) separately.
 
 ### Does Desktop Commander automatically update?
-Yes, when installed through npx or Smithery, Desktop Commander automatically updates to the latest version when you restart Claude. No manual update process is needed.
+It depends on your installation. [Check the configured package, local checkout or Docker image](#checking-for-updates) and verify the running version after restarting.
 
 ### What are the most common use cases?
 - Exploring and understanding complex codebases
