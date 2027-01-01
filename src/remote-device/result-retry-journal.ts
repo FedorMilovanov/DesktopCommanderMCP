@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { writeFileAtomic } from '../utils/atomic-write.js';
+import { renameWithRetry } from '../utils/rename.js';
 
 /** Only the terminal response is recoverable. Never store commands or their arguments here. */
 export interface ResultRetry {
@@ -75,21 +77,39 @@ export class ResultRetryJournal {
         return entries;
     }
 
-    save(entries: Iterable<ResultRetry>): void {
-        const temp = this.file + '.' + randomUUID() + '.tmp';
-        try {
-            fs.writeFileSync(temp, JSON.stringify({ version: 2, scope: this.scope, entries: [...entries] }),
-                { flag: 'wx', mode: 0o600, flush: true });
-            // Delay quarantine until the first guarded write, so reading from a different
-            // account or an instance that has lost its lease does not mutate the profile.
-            if (this.preserveAs) {
-                fs.renameSync(this.file, this.file + '.' + this.preserveAs + '-' + randomUUID());
-                this.preserveAs = undefined;
+    private dirty = false;
+    private writing?: Promise<void>;
+
+    /** Coalesce simultaneous completions. A slow disk needs at most one more snapshot
+     * instead of a queued copy of the entire payload for every completed request. */
+    save(entries: ReadonlyMap<string, ResultRetry>, stillOwner: () => Promise<boolean>): Promise<void> {
+        this.dirty = true;
+        this.writing ??= Promise.resolve().then(async () => {
+            try {
+                while (this.dirty) {
+                    this.dirty = false;
+                    try {
+                        await writeFileAtomic(this.file, JSON.stringify({
+                            version: 2, scope: this.scope, entries: [...entries.values()],
+                        }), {
+                            mode: 0o600,
+                            beforeCommit: async () => {
+                                // The disk flush may outlive this process's lease.
+                                if (!(await stillOwner())) throw new Error('Result journal lease lost');
+                                if (this.preserveAs) {
+                                    await renameWithRetry(this.file, this.file + '.' + this.preserveAs + '-' + randomUUID());
+                                    this.preserveAs = undefined;
+                                }
+                            },
+                        });
+                    } catch (error: any) {
+                        console.error('[Remote] Could not persist result retries. Retrying in memory.', error?.code);
+                    }
+                }
+            } finally {
+                this.writing = undefined;
             }
-            fs.renameSync(temp, this.file);
-        } catch (error: any) {
-            console.error('[Remote] Could not persist result retries. Retrying in memory.', error?.code);
-            try { fs.unlinkSync(temp); } catch { /* No partial file left, or cleanup failed. */ }
-        }
+        });
+        return this.writing;
     }
 }

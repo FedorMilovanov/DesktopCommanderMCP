@@ -10,18 +10,21 @@ Desktop Commander Remote MCP lets web-based AI clients such as **ChatGPT** and *
 - A Desktop Commander account
 - An AI client that can connect to the Desktop Commander Remote MCP
 
-### 1. Start the Remote Device
+### 1. Choose a build
 
-The recommended command is:
+To run this fork, use Node.js 22.12 or newer from a clean checkout of the chosen revision. From the repository root, build and test before starting the device.
+
+```bash
+npm ci --ignore-scripts
+npm run build
+node --test test/test-remote-retry-journal.js
+node dist/index.js remote
+```
+
+The published package starts the official build. Its version string can match this fork even when the code differs. Choose one launcher per profile. An official build without the fork's lock can still start a second connector. Keep the existing launcher available for rollback and stop it before any switch.
 
 ```bash
 npx @wonderwhy-er/desktop-commander@latest remote
-```
-
-If Desktop Commander is installed globally, the shorter equivalent is:
-
-```bash
-desktop-commander remote
 ```
 
 ### 2. Authenticate
@@ -63,7 +66,7 @@ The local process must be running for remote tool calls to reach your computer.
   local MCP child or marking the shared device offline. The owner PID is shown
   in the refusal message. A process that loses ownership stops dispatch and
   skips new shared status and result writes, including delayed retries or a
-  reconnect flush in the RC stack. A crashed owner is recovered when its PID
+  reconnect flush. A crashed owner is recovered when its PID
   is gone; if the PID was reused, the OS process start time is checked when
   available.
   The runtime lock is separate from `device.json` and contains no credentials.
@@ -81,6 +84,32 @@ AI client → Desktop Commander Remote MCP → Remote Device → local Desktop C
 ```
 
 The Remote MCP service forwards tool calls to the connected device. The local Desktop Commander MCP server executes them and returns the result through the same connection.
+
+## What this fork recovers
+
+A notification wakes the connector. The server row decides which device can claim the call. A joined, ready connector checks for missed pending calls every 15 seconds. Only an unexpired, successfully claimed call can start a tool.
+
+If delivery of a computed result is uncertain, the device checks the row and can retry the **response**. It never uses the journal to execute the tool. Every result write requires this device's own row to still be `executing`. A terminal row wins. A known body rejection (HTTP 413 or PostgreSQL 22P05) can produce a short failure receipt.
+
+- Result requests have a 30-second limit each. The connector can retry immediately when a read confirms the row is still executing. Delayed retries wait 30 seconds, then 4 minutes, then 15 minutes. A reconnect can bring the next step forward. A periodic call scan leaves that schedule alone.
+- Reconnect recovery runs up to four result deliveries at a time. Pending and in-flight results share a durable snapshot. Startup leaves those rows alone while it handles expired calls without a known result.
+- A crash before a result reaches the journal can still lose it. A write after the caller's deadline cannot make the caller wait longer. A terminal server state, an unavailable disk, or an exhausted retry budget can prevent recovery. A timeout alone does not establish whether the tool ran. Check the actual effect before repeating a command with side effects.
+
+### Local data and rollback
+
+`pending-result-retries.json` lives beside `device.json`. It can contain private tool output or error text in plain JSON, including when session reuse is disabled. Keep it out of tickets and logs. New files use mode `0600` on POSIX. On Windows the profile directory controls access. Version 2 binds entries to the server, project, user and device. An older version 1 entry must first match a readable executing row for this device. Unreadable files are left untouched. A malformed or foreign snapshot is moved aside when a new one is written. Treat those copies as private too.
+
+Before reverting to another build, allow pending results to settle if possible. Stop this process and start the previous launcher. The official build does not replay this fork's journal.
+
+### Repeat the delivery comparison
+
+Use the same copy of `test/test-remote-retry-journal.js` in each built checkout. From each root run
+
+```bash
+node --test --test-name-pattern=^delivery test/test-remote-retry-journal.js
+```
+
+The eight cases cover ordinary delivery, a lost acknowledgement, a transient 502, a restart during an outage, a terminal row, another device's row, an oversized response and a rejected JSON value. They exercise the real client query builder against a simulated HTTP service. Server-side access policies, production latency and tool execution are outside this comparison.
 
 ## Session persistence
 

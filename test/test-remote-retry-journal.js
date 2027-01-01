@@ -21,7 +21,7 @@ function fixture(t) {
     let dispatches = 0;
     t.after(() => {
         for (const channel of channels) {
-            for (const entry of channel.pendingResultRetries.values()) clearTimeout(entry.timer);
+            for (const entry of channel.pendingResultRetries?.values() ?? []) clearTimeout(entry.timer);
         }
         fs.rmSync(dir, { recursive: true, force: true });
         assert.equal(dispatches, 0, 'result recovery must never dispatch a tool');
@@ -39,7 +39,7 @@ function fixture(t) {
         if (response) return response;
         const changed = matching.filter(row => query.get('status') === null || query.get('status') === 'eq.' + row.status);
         for (const row of changed) Object.assign(row, payload);
-        return new Response(null, { status: 204, headers: { 'Content-Range': '*/' + changed.length } });
+        return hooks.afterWrite?.() ?? new Response(null, { status: 204, headers: { 'Content-Range': '*/' + changed.length } });
     }
 
     function start(deviceId = 'device', userId = 'owner') {
@@ -60,62 +60,80 @@ function fixture(t) {
     }
     function queue(channel, id) {
         if (!rows.has(id)) add(id);
-        channel.scheduleDelayedResultRetry(id, 'completed', { text: id }, null);
+        return channel.scheduleDelayedResultRetry(id, 'completed', { text: id }, null);
     }
     const entries = () => JSON.parse(fs.readFileSync(journal, 'utf8')).entries;
     return { start, add, queue, entries, journal, writes, hooks };
 }
 
-test('even the first PATCH preserves a terminal row and stays on this device', async t => {
-    const f = fixture(t);
-    const channel = f.start();
-    const row = f.add('late', 'failed');
-    const other = f.add('foreign');
-    other.device_id = 'other';
-    await channel.updateCallResult('late', 'completed', { data: 1 });
-    await channel.updateCallResult('foreign', 'completed', { data: 2 });
-    assert.equal(row.status, 'failed');
-    assert.equal(other.status, 'executing');
-    for (const { query } of f.writes) {
-        assert.equal(query.get('status'), 'eq.executing');
-        assert.equal(query.get('device_id'), 'eq.device');
-    }
-});
+// Use --test-name-pattern=^delivery to run these same eight cases against another build.
+for (const [scenario, expected] of Object.entries({
+    ordinary: 'completed', lostAck: 'completed', transient502: 'completed', outageRestart: 'completed',
+    alreadyTerminal: 'failed', wrongDevice: 'executing', tooLarge: 'failed', rejectedJSON: 'failed',
+})) {
+    test('delivery / ' + scenario, async t => {
+        const f = fixture(t);
+        const row = f.add('job', scenario === 'alreadyTerminal' ? 'failed' : 'executing');
+        if (scenario === 'wrongDevice') row.device_id = 'other';
+        const channel = f.start();
+        const error = (status, code = '') => Response.json({ code, message: 'simulated failure' }, { status });
+        let online = false;
+        f.hooks.beforeWrite = (_id, payload) => {
+            if (scenario === 'transient502' && f.writes.length === 1) return error(502);
+            if (scenario === 'outageRestart' && !online) return error(502);
+            if (scenario === 'tooLarge' && payload.status === 'completed') return error(413);
+            if (scenario === 'rejectedJSON' && payload.status === 'completed') return error(400, '22P05');
+        };
+        f.hooks.afterWrite = () => {
+            if (scenario === 'lostAck' && f.writes.length === 1) return error(502);
+        };
+        await channel.updateCallResult('job', 'completed', { text: 'sentinel' });
+        if (scenario === 'outageRestart') {
+            for (const entry of channel.pendingResultRetries?.values() ?? []) clearTimeout(entry.timer);
+            online = true;
+            await f.start().flushPendingResultRetries?.();
+            await drain();
+        }
+        assert.equal(row.status, expected);
+        assert.deepEqual(row.result, expected === 'completed' ? { text: 'sentinel' } : undefined);
+        if (scenario === 'lostAck') assert.equal(f.writes.length, 1);
+    });
+}
 
 test('one acknowledgement cannot erase another in-flight result across a crash', async t => {
     const f = fixture(t);
     const first = f.start();
     const hold = Promise.withResolvers();
     f.hooks.beforeWrite = id => id === 'slow' ? hold.promise : undefined;
-    f.queue(first, 'slow');
-    f.queue(first, 'fast');
-    first.flushPendingResultRetries();
-    first.flushPendingResultRetries();
+    await f.queue(first, 'slow');
+    await f.queue(first, 'fast');
+    const batch = first.flushPendingResultRetries();
+    await first.flushPendingResultRetries();
     await drain();
+    await first.resultJournal.writing;
     assert.deepEqual(f.writes.map(w => w.id).sort(), ['fast', 'slow']);
     assert.deepEqual(f.entries().map(e => e.callId), ['slow']);
     const second = f.start();
     f.hooks.beforeWrite = undefined;
-    second.flushPendingResultRetries();
-    await drain();
+    await second.flushPendingResultRetries();
     assert.deepEqual(f.writes.map(w => w.id).sort(), ['fast', 'slow', 'slow']);
     assert.deepEqual(f.entries(), []);
     hold.resolve();
-    await drain();
+    await batch;
 });
 
 test('startup cannot fail a recoverable expired call while its result is in flight', async t => {
     const f = fixture(t);
     const row = f.add('computed');
     const orphan = f.add('orphan');
-    f.queue(f.start(), 'computed');
+    await f.queue(f.start(), 'computed');
     const channel = f.start();
     const hold = Promise.withResolvers();
     f.hooks.beforeWrite = (_id, payload) => payload.status === 'completed' ? hold.promise : undefined;
-    channel.flushPendingResultRetries();
+    const batch = channel.flushPendingResultRetries();
     await channel.recoverStaleExecutingCalls();
     hold.resolve();
-    await drain();
+    await batch;
     assert.equal(orphan.status, 'failed');
     assert.equal(row.status, 'completed');
     assert.deepEqual(row.result, { text: 'computed' });
@@ -124,12 +142,11 @@ test('startup cannot fail a recoverable expired call while its result is in flig
 
 test('a new failure before the first reconnect does not truncate previous work', async t => {
     const f = fixture(t);
-    f.queue(f.start(), 'prior');
+    await f.queue(f.start(), 'prior');
     const channel = f.start();
-    f.queue(channel, 'new');
+    await f.queue(channel, 'new');
     assert.deepEqual(f.entries().map(e => e.callId).sort(), ['new', 'prior']);
-    channel.flushPendingResultRetries();
-    await drain();
+    await channel.flushPendingResultRetries();
     assert.deepEqual(f.writes.map(w => w.id).sort(), ['new', 'prior']);
 });
 
@@ -138,13 +155,11 @@ test('an exhausted retry budget stays exhausted after restart', async t => {
     const channel = f.start();
     channel.resultWriteRetryDelaysMs = [60_000];
     f.hooks.beforeWrite = () => Response.json({ message: 'lost' }, { status: 502 });
-    f.queue(channel, 'outage');
-    channel.flushPendingResultRetries();
-    await drain();
+    await f.queue(channel, 'outage');
+    await channel.flushPendingResultRetries();
     assert.equal(f.writes.length, 2);
     assert.deepEqual(f.entries(), []);
-    f.start().flushPendingResultRetries();
-    await drain();
+    await f.start().flushPendingResultRetries();
     assert.equal(f.writes.length, 2);
 });
 
@@ -152,24 +167,23 @@ test('a former owner cannot replace the new owner’s journal after a slow PATCH
     const f = fixture(t);
     const channel = f.start();
     const hold = Promise.withResolvers();
-    f.queue(channel, 'old');
+    await f.queue(channel, 'old');
     f.hooks.beforeWrite = () => hold.promise;
-    channel.flushPendingResultRetries();
+    const batch = channel.flushPendingResultRetries();
     await drain();
     channel.setOwnershipGuard(async () => false);
     fs.writeFileSync(f.journal, 'new owner snapshot');
     hold.resolve();
-    await drain();
+    await batch;
     assert.equal(fs.readFileSync(f.journal, 'utf8'), 'new owner snapshot');
 });
 
 test('restored payloads never leave through a different user or device', async t => {
     const f = fixture(t);
-    f.queue(f.start(), 'private');
+    await f.queue(f.start(), 'private');
     if (process.platform !== 'win32') assert.equal(fs.statSync(f.journal).mode & 0o077, 0);
-    f.start('different').flushPendingResultRetries();
-    f.start('device', 'different').flushPendingResultRetries();
-    await drain();
+    await f.start('different').flushPendingResultRetries();
+    await f.start('device', 'different').flushPendingResultRetries();
     assert.equal(f.writes.length, 0);
 });
 
@@ -180,8 +194,7 @@ test('a malformed entry cannot relax the executing predicate or create a new com
         { callId: 'done', status: 'pending', expectedStatus: 'completed', step: 0 },
         { callId: 'done', status: 'failed', expectedStatus: 'completed', step: 0 },
     ] }));
-    f.start().flushPendingResultRetries();
-    await drain();
+    await f.start().flushPendingResultRetries();
     assert.equal(f.writes.length, 0);
     assert.equal(row.status, 'completed');
 });
@@ -192,9 +205,108 @@ test('a legacy v1 completed result can still be recovered', async t => {
     fs.writeFileSync(f.journal, JSON.stringify({ version: 1, entries: [
         { callId: 'old', status: 'completed', result: { ok: true }, step: 0 },
     ] }));
-    f.start().flushPendingResultRetries();
-    await drain();
+    await f.start().flushPendingResultRetries();
     assert.equal(row.status, 'completed');
     assert.deepEqual(row.result, { ok: true });
+    assert.deepEqual(f.entries(), []);
+});
+
+test('a stalled request reaches the retry schedule when its signal aborts', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    const row = f.add('stalled');
+    const interrupted = new AbortController();
+    channel.resultRequestSignal = () => interrupted.signal;
+    f.hooks.beforeWrite = async (_id, _payload, signal) => {
+        interrupted.abort();
+        signal.throwIfAborted();
+    };
+    await channel.updateCallResult('stalled', 'completed', { text: 'ready' });
+    assert.ok(f.writes.length > 0 && f.writes.length <= 2);
+    assert.ok(f.writes[0].signal?.aborted);
+    assert.equal(f.entries()[0].callId, row.id);
+    f.hooks.beforeWrite = undefined;
+    await f.start().flushPendingResultRetries();
+    assert.equal(row.status, 'completed');
+});
+
+test('immediate retry rechecks ownership after the first response is lost', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    f.add('moved');
+    let owner = true;
+    channel.setOwnershipGuard(async () => owner);
+    f.hooks.beforeWrite = () => {
+        owner = false;
+        return Response.json({ message: 'unavailable' }, { status: 502 });
+    };
+    await assert.rejects(channel.updateCallResult('moved', 'completed', { ok: true }),
+        { code: 'REMOTE_DEVICE_OWNERSHIP_LOST' });
+    assert.equal(f.writes.length, 1);
+});
+
+test('an oversized response rejected during delayed delivery never gets requeued', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    channel.resultWriteRetryDelaysMs = [60_000];
+    await f.queue(channel, 'large');
+    f.hooks.beforeWrite = (_id, payload) => Response.json({ message: 'lost' },
+        { status: payload.status === 'completed' ? 413 : 502 });
+    await channel.flushPendingResultRetries();
+    assert.deepEqual(f.writes.map(w => w.payload.status), ['completed', 'failed', 'failed']);
+    assert.deepEqual(f.entries(), []);
+    assert.equal(channel.pendingResultRetries.size, 0);
+});
+
+test('a v1 entry from a different device is verified without sending its payload', async t => {
+    const f = fixture(t);
+    f.add('legacy');
+    fs.writeFileSync(f.journal, JSON.stringify({ version: 1, entries: [
+        { callId: 'legacy', status: 'completed', result: { private: true }, step: 0 },
+    ] }));
+    await f.start('different').flushPendingResultRetries();
+    assert.equal(f.writes.length, 0);
+});
+
+test('overlapping reconnects share a bounded batch and preserve later retry steps', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    const hold = Promise.withResolvers();
+    const names = Array.from({ length: 19 }, (_, i) => 'call-' + i);
+    await Promise.all(names.map(id => f.queue(channel, id)));
+    assert.equal(f.entries().length, names.length);
+    f.hooks.beforeWrite = id => id === 'call-13'
+        ? Response.json({ message: 'unavailable' }, { status: 502 }) : hold.promise;
+    const batch = channel.flushPendingResultRetries();
+    await channel.flushPendingResultRetries();
+    await drain();
+    assert.equal(f.writes.length, 4);
+    hold.resolve();
+    await batch;
+    assert.equal(f.writes.length, names.length + 1);
+    assert.deepEqual(f.entries().map(e => [e.callId, e.step]), [['call-13', 1]]);
+    f.hooks.beforeWrite = undefined;
+    await channel.flushPendingResultRetries();
+    assert.deepEqual(f.entries(), []);
+});
+
+test('transient sign-out resumes the same user’s queued results after session recovery', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    const row = f.add('paused');
+    await f.queue(channel, 'paused');
+    const renewed = Promise.withResolvers();
+    channel.lastKnownSession = { access_token: 'fixture', refresh_token: 'fixture' };
+    channel.client.auth.setSession = async () => ({ error: null });
+    channel.client.auth.refreshSession = () => renewed.promise;
+    const recovery = channel.handleSignedOut();
+    await channel.firePendingResultRetry(row.id);
+    assert.equal(f.writes.length, 0);
+    renewed.resolve({ data: { session: { access_token: 'fixture', user: { id: 'owner' } } }, error: null });
+    await recovery;
+    await drain();
+    await channel.resultJournal.writing;
+    assert.equal(row.status, 'completed');
+    assert.equal(f.writes.length, 1);
     assert.deepEqual(f.entries(), []);
 });

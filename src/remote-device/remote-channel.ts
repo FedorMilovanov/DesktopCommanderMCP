@@ -287,6 +287,7 @@ export class RemoteChannel {
     private journaledRetries = new Map<string, ResultRetry>();
     private resultJournal?: ResultRetryJournal;
     private projectUrl = '';
+    private resultFlushRunning = false;
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -501,7 +502,8 @@ export class RemoteChannel {
             this.handlingSignedOut = false;
             return;
         }
-        this.authGeneration++;
+        const recoveryGeneration = ++this.authGeneration;
+        let resumeResults = false;
         // A retry for the old session must not block MQTT startup if session recovery succeeds.
         this.cancelMqttRestart();
         try {
@@ -531,6 +533,7 @@ export class RemoteChannel {
                                     refresh_token: renewed.refresh_token ?? cached.refresh_token,
                                 };
                             }
+                            resumeResults = !!renewed?.user?.id && renewed.user.id === this.user?.id;
                             console.log('   - ✅ Remote session restored after a transient sign-out');
                             await captureRemote('remote_channel_signed_out_recovered', {});
                             return;
@@ -588,6 +591,11 @@ export class RemoteChannel {
             console.debug(`[DEBUG] handleSignedOut() failed: ${error?.message}`);
         } finally {
             this.handlingSignedOut = false;
+            if (resumeResults && recoveryGeneration === this.authGeneration && !this.sessionLost
+                && !this.shuttingDown && this.matchesResultScope()) {
+                for (const scheduled of this.pendingResultRetries.values()) scheduled.generation = recoveryGeneration;
+                void this.flushPendingResultRetries();
+            }
             if (!this.sessionLost && !this.shuttingDown && this.removeMqttRolloutListener) {
                 this.updateMqttTransport(rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED'));
             }
@@ -937,7 +945,7 @@ export class RemoteChannel {
     private recoverAfterMqttChange(reason: string): void {
         // A genuine reconnect flushes computed results; periodic sweeps must
         // preserve each delayed retry's backoff schedule.
-        this.flushPendingResultRetries();
+        void this.flushPendingResultRetries();
         this.recoverPendingCalls(reason).catch((error: any) => {
             console.error(`[DEBUG] Pending call recovery failed (${reason}):`, error?.message);
         });
@@ -1017,7 +1025,7 @@ export class RemoteChannel {
         // Broadcast is only a wake-up signal; mcp_remote_calls is the durable
         // queue. Drain calls whose doorbell was missed while disconnected. Each
         // row still goes through the atomic pending -> executing claim.
-        this.flushPendingResultRetries();
+        void this.flushPendingResultRetries();
         this.recoverPendingCalls().catch((error: any) => {
             console.error('[DEBUG] Pending call recovery failed:', error?.message);
         });
@@ -1923,7 +1931,7 @@ export class RemoteChannel {
     private async firePendingResultRetry(callId: string): Promise<void> {
         const scheduled = this.pendingResultRetries.get(callId);
         const entry = this.journaledRetries.get(callId);
-        if (!scheduled || !entry) return;
+        if (!scheduled || !entry || this.handlingSignedOut) return;
         this.pendingResultRetries.delete(callId);
         clearTimeout(scheduled.timer);
         if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut
@@ -1965,10 +1973,26 @@ export class RemoteChannel {
     }
 
     /** Reconnect is an early wake-up. A periodic pending-call sweep must not spend retry slots. */
-    private flushPendingResultRetries(): void {
+    private async flushPendingResultRetries(): Promise<void> {
+        if (this.resultFlushRunning || this.handlingSignedOut || this.sessionLost || this.shuttingDown) return;
         this.restorePendingResultRetries();
-        for (const callId of [...this.pendingResultRetries.keys()]) {
-            void this.firePendingResultRetry(callId);
+        if (!this.pendingResultRetries.size) return;
+        this.resultFlushRunning = true;
+        // One reconnect snapshot. A timer may win the race or install a later
+        // step while this batch drains. Never spend the later step in its place.
+        const batch = [...this.pendingResultRetries.values()];
+        const iterator = batch.values();
+        const worker = async () => {
+            for (const slot of iterator) {
+                if (this.pendingResultRetries.get(slot.callId) === slot) {
+                    await this.firePendingResultRetry(slot.callId);
+                }
+            }
+        };
+        try {
+            await Promise.all(Array.from({ length: Math.min(4, batch.length) }, worker));
+        } finally {
+            this.resultFlushRunning = false;
         }
     }
 
@@ -1985,8 +2009,9 @@ export class RemoteChannel {
 
     private async persistPendingResultRetries(): Promise<void> {
         if (!this.resultJournal || (this.ownershipGuard && !(await this.ownsInstance()))) return;
-        // Take the snapshot after the asynchronous check, never before it.
-        if (this.matchesResultScope()) this.resultJournal.save(this.journaledRetries.values());
+        if (!this.matchesResultScope()) return;
+        await this.resultJournal.save(this.journaledRetries, async () =>
+            (await this.ownsInstance()) && this.matchesResultScope());
     }
 
     /** Load before the first local enqueue as well as startup recovery and reconnect. */
