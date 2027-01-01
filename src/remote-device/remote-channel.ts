@@ -279,6 +279,8 @@ export class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost = false;
     private handlingSignedOut = false;
+    /** A request from the preceding generation can queue a response only across a verified renewal. */
+    private renewedResultGeneration?: number;
     /** Delays before the bounded delayed result-write retries; tests shorten them. */
     private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS, RESULT_WRITE_RETRY_THIRD_DELAY_MS];
     // Timers are consumed at dispatch. The durable set includes queued AND in-flight
@@ -503,7 +505,7 @@ export class RemoteChannel {
             return;
         }
         const recoveryGeneration = ++this.authGeneration;
-        let resumeResults = false;
+        this.renewedResultGeneration = undefined;
         // A retry for the old session must not block MQTT startup if session recovery succeeds.
         this.cancelMqttRestart();
         try {
@@ -527,13 +529,15 @@ export class RemoteChannel {
                         restoreError = refreshError ?? null;
                         if (!restoreError) {
                             const renewed = data?.session;
-                            if (renewed?.access_token) {
-                                this.lastKnownSession = {
-                                    access_token: renewed.access_token,
-                                    refresh_token: renewed.refresh_token ?? cached.refresh_token,
-                                };
+                            const renewedUserId = renewed?.user?.id ?? data?.user?.id;
+                            if (!renewed?.access_token || !renewedUserId || renewedUserId !== this.user?.id) {
+                                throw new Error('Remote session renewal did not confirm the same user');
                             }
-                            resumeResults = !!renewed?.user?.id && renewed.user.id === this.user?.id;
+                            this.lastKnownSession = {
+                                access_token: renewed.access_token,
+                                refresh_token: renewed.refresh_token ?? cached.refresh_token,
+                            };
+                            this.renewedResultGeneration = recoveryGeneration;
                             console.log('   - ✅ Remote session restored after a transient sign-out');
                             await captureRemote('remote_channel_signed_out_recovered', {});
                             return;
@@ -591,7 +595,7 @@ export class RemoteChannel {
             console.debug(`[DEBUG] handleSignedOut() failed: ${error?.message}`);
         } finally {
             this.handlingSignedOut = false;
-            if (resumeResults && recoveryGeneration === this.authGeneration && !this.sessionLost
+            if (this.renewedResultGeneration === recoveryGeneration && recoveryGeneration === this.authGeneration && !this.sessionLost
                 && !this.shuttingDown && this.matchesResultScope()) {
                 for (const scheduled of this.pendingResultRetries.values()) scheduled.generation = recoveryGeneration;
                 void this.flushPendingResultRetries();
@@ -1686,7 +1690,10 @@ export class RemoteChannel {
             throw new Error('Client not initialized');
         }
         const generation = options.generation ?? this.authGeneration;
-        await this.checkResultWriter(generation);
+        if (!(await this.checkResultWriter(generation))) {
+            await this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options.delayedRetry, generation);
+            return 'unknown';
+        }
         // The DB terminal-status trigger stamps completed_at using PostgreSQL
         // time. Do not send a device-generated timestamp.
         const updateData: { status: string; result?: unknown; error_message?: string } = { status };
@@ -1738,8 +1745,13 @@ export class RemoteChannel {
         for (;;) {
             attempt++;
             if (attempt > 1) {
-                try { await this.checkResultWriter(generation); }
-                catch (error) { finishWrite('unknown'); throw error; }
+                try {
+                    if (!(await this.checkResultWriter(generation))) {
+                        finishWrite('unknown');
+                        await this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options.delayedRetry, generation);
+                        return 'unknown';
+                    }
+                } catch (error) { finishWrite('unknown'); throw error; }
             }
             try {
                 response = await this.attemptCallResultWrite(callId, updateData);
@@ -1860,15 +1872,26 @@ export class RemoteChannel {
         return 'unconfirmed';
     }
 
-    private async checkResultWriter(generation: number): Promise<void> {
+    /** True only for the current session or its immediate predecessor during a same-user renewal. */
+    private canQueueResult(generation: number): boolean {
+        return !this.shuttingDown && !this.sessionLost && this.matchesResultScope() && (
+            generation === this.authGeneration ||
+            (generation + 1 === this.authGeneration &&
+                (this.handlingSignedOut || this.renewedResultGeneration === this.authGeneration))
+        );
+    }
+
+    /** False pauses delivery. A different session or a lost profile lease stops it. */
+    private async checkResultWriter(generation: number): Promise<boolean> {
         if (this.ownershipGuard && !(await this.ownsInstance())) {
             throw Object.assign(new Error('Remote device profile ownership lost; result write skipped'), {
                 code: 'REMOTE_DEVICE_OWNERSHIP_LOST',
             });
         }
-        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+        if (!this.canQueueResult(generation)) {
             throw new Error('Remote session changed; result write skipped');
         }
+        return !this.handlingSignedOut && generation === this.authGeneration;
     }
 
     private resultRequestSignal(): AbortSignal {
@@ -1916,15 +1939,14 @@ export class RemoteChannel {
         generation = this.authGeneration,
         verifyRow = false,
     ): Promise<void> {
-        if (step >= this.resultWriteRetryDelaysMs.length || !this.client || this.shuttingDown
-            || this.sessionLost || this.handlingSignedOut || generation !== this.authGeneration) return;
+        if (step >= this.resultWriteRetryDelaysMs.length || !this.client || !this.canQueueResult(generation)) return;
         this.restorePendingResultRetries();
         if (this.pendingResultRetries.has(callId) || (step === 0 && this.journaledRetries.has(callId))) return;
         const entry = { callId, status, result, errorMessage, step, verifyRow };
         const timer = setTimeout(() => { void this.firePendingResultRetry(callId); }, this.resultWriteRetryDelaysMs[step]);
         timer.unref?.();
         this.journaledRetries.set(callId, entry);
-        this.pendingResultRetries.set(callId, { ...entry, generation, timer });
+        this.pendingResultRetries.set(callId, { ...entry, generation: this.authGeneration, timer });
         await this.persistPendingResultRetries();
     }
 
@@ -1942,7 +1964,12 @@ export class RemoteChannel {
             if (entry.verifyRow) {
                 // v1 snapshots predate profile binding. Do not send the payload until
                 // the authenticated device can actually see its own executing row.
-                await this.checkResultWriter(generation);
+                if (!(await this.checkResultWriter(generation))) {
+                    await this.scheduleDelayedResultRetry(callId, entry.status, entry.result,
+                        entry.errorMessage, entry.step + 1, generation, true);
+                    await this.finishResultRetry(entry);
+                    return;
+                }
                 const status = await this.readCallStatus(callId);
                 if (status === null) {
                     await this.scheduleDelayedResultRetry(callId, entry.status, entry.result,

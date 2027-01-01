@@ -92,7 +92,7 @@ A notification wakes the connector. The server row decides which device can clai
 If delivery of a computed result is uncertain, the device checks the row and can retry the **response**. It never uses the journal to execute the tool. Every result write requires this device's own row to still be `executing`. A terminal row wins. A known body rejection (HTTP 413 or PostgreSQL 22P05) can produce a short failure receipt.
 
 - Result requests have a 30-second limit each. The connector can retry immediately when a read confirms the row is still executing. Delayed retries wait 30 seconds, then 4 minutes, then 15 minutes. A reconnect can bring the next step forward. A periodic call scan leaves that schedule alone.
-- Reconnect recovery runs up to four result deliveries at a time. Pending and in-flight results share a durable snapshot. Startup leaves those rows alone while it handles expired calls without a known result.
+- Reconnect recovery runs up to four result deliveries at a time. Pending and in-flight results share a durable snapshot. Startup leaves those rows alone while it handles expired calls without a known result. During a transient sign-out it queues new results locally. Delivery resumes only after a renewal confirms the same user.
 - A crash before a result reaches the journal can still lose it. A write after the caller's deadline cannot make the caller wait longer. A terminal server state, an unavailable disk, or an exhausted retry budget can prevent recovery. A timeout alone does not establish whether the tool ran. Check the actual effect before repeating a command with side effects.
 
 ### Local data and rollback
@@ -110,6 +110,8 @@ node --test --test-name-pattern=^delivery test/test-remote-retry-journal.js
 ```
 
 The eight cases cover ordinary delivery, a lost acknowledgement, a transient 502, a restart during an outage, a terminal row, another device's row, an oversized response and a rejected JSON value. They exercise the real client query builder against a simulated HTTP service. Server-side access policies, production latency and tool execution are outside this comparison.
+
+For a separate process test, run `node test/test-remote-result-restart.js`. It starts the connector and local MCP in a temporary profile, serves four files on loopback and stops the test processes twice. It checks the actual file requests, terminal writes, restored output and remaining journal entries.
 
 ## Session persistence
 

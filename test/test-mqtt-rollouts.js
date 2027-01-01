@@ -241,7 +241,7 @@ await test('a restored session can start MQTT while the previous session had a r
     f.channel.lastKnownSession = { access_token: 'token', refresh_token: 'refresh' };
     f.channel.client.auth = {
         setSession: async () => ({ error: null }),
-        refreshSession: async () => ({ data: { session: f.channel.lastKnownSession }, error: null }),
+        refreshSession: async () => ({ data: { session: f.channel.lastKnownSession, user: f.channel.user }, error: null }),
     };
     f.channel.prepareMqttConfig = async () => ({});
     await f.channel.handleSignedOut();

@@ -107,6 +107,8 @@ export async function startRemoteStandIn({
     rollouts: {},
     /** The mcp_remote_calls rows, as the server writes them */
     calls: [],
+    /** Optional result fault injection: reject, stall before commit, or lose the acknowledgement. */
+    resultFault: null,
     /** Every upload to /diagnostics: { url, headers, body (a Buffer) } */
     uploads: [],
     /** Phoenix heartbeats answered on the realtime websocket */
@@ -334,15 +336,25 @@ export async function startRemoteStandIn({
         const representation = /return=representation/.test(request.headers.prefer || '');
         return representation ? [200, [{ id: deviceId, device_name: 'stand-in-host' }]] : [204, null];
       }
-      if (table === 'mcp_remote_calls' && request.method === 'GET') {
-        // What a device that just became reachable asks for: its pending rows
-        return [200, standIn.calls.filter((call) => call.status === 'pending').map(({ id, device_id }) => ({ id, device_id }))];
-      }
-      if (table === 'mcp_remote_calls' && request.method === 'PATCH') {
-        const call = standIn.calls.find((candidate) => url.searchParams.get('id') === `eq.${candidate.id}`);
-        if (call) Object.assign(call, JSON.parse(body || '{}'));
+      if (table === 'mcp_remote_calls' && ['GET', 'PATCH'].includes(request.method)) {
+        const query = url.searchParams;
+        const matching = standIn.calls.filter(call => {
+          if (!['id', 'device_id', 'status'].every(key => !query.has(key) || query.get(key) === 'eq.' + call[key])) return false;
+          if (query.get('timeout_at') === 'gt.now') return Date.parse(call.timeout_at) > Date.now();
+          if (query.get('timeout_at') === 'lt.now') return Date.parse(call.timeout_at) < Date.now();
+          return true;
+        });
+        if (request.method === 'GET') return [200, matching];
+        const patch = JSON.parse(body || '{}');
+        for (const call of matching) {
+          const fault = patch.status !== 'executing' && standIn.resultFault?.(call, patch);
+          if (fault === 'reject') return [502, { message: 'stand-in unavailable' }];
+          if (fault === 'stall') return null;
+          Object.assign(call, patch);
+          if (fault === 'lose-ack') return null;
+        }
         const representation = /return=representation/.test(request.headers.prefer || '');
-        return representation ? [200, call ? [{ ...call }] : []] : [204, null];
+        return representation ? [200, matching] : [204, null, { 'Content-Range': '*/' + matching.length }];
       }
     }
     standIn.unexpected.push(route);
@@ -356,11 +368,14 @@ export async function startRemoteStandIn({
     request.on('end', () => {
       const raw = Buffer.concat(chunks);
       const respond = () => {
-        const [status, payload] = handle(request, raw.toString('utf8'), raw);
+        const reply = handle(request, raw.toString('utf8'), raw);
+        if (!reply) return; // Hold a response until the test stops this device.
+        const [status, payload, headers] = reply;
         if (standIn.serverAheadSec) {
           response.setHeader('Date', new Date(Date.now() + standIn.serverAheadSec * 1000).toUTCString());
         }
         response.writeHead(status, {
+          ...headers,
           'Content-Type': 'application/json',
           // Error bodies carry `code`, the shape auth-js reads from API version 2024-01-01 on
           'X-Supabase-Api-Version': '2024-01-01',

@@ -296,10 +296,7 @@ test('transient sign-out resumes the same user’s queued results after session 
     const row = f.add('paused');
     await f.queue(channel, 'paused');
     const renewed = Promise.withResolvers();
-    channel.lastKnownSession = { access_token: 'fixture', refresh_token: 'fixture' };
-    channel.client.auth.setSession = async () => ({ error: null });
-    channel.client.auth.refreshSession = () => renewed.promise;
-    const recovery = channel.handleSignedOut();
+    const recovery = renew(channel, renewed);
     await channel.firePendingResultRetry(row.id);
     assert.equal(f.writes.length, 0);
     renewed.resolve({ data: { session: { access_token: 'fixture', user: { id: 'owner' } } }, error: null });
@@ -309,4 +306,69 @@ test('transient sign-out resumes the same user’s queued results after session 
     assert.equal(row.status, 'completed');
     assert.equal(f.writes.length, 1);
     assert.deepEqual(f.entries(), []);
+});
+
+function renew(channel, renewed) {
+    channel.lastKnownSession = { access_token: 'fixture', refresh_token: 'fixture' };
+    channel.client.auth.setSession = async () => ({ error: null });
+    channel.client.auth.refreshSession = () => renewed.promise;
+    return channel.handleSignedOut();
+}
+
+test('a tool finishing while the account is being renewed can return its result', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    const row = f.add('completed-during-refresh');
+    const renewed = Promise.withResolvers();
+    const refreshing = renew(channel, renewed);
+    const outcome = await channel.updateCallResult(row.id, 'completed', { text: row.id });
+    assert.equal(outcome, 'unknown');
+    assert.equal(f.writes.length, 0);
+    assert.deepEqual(f.entries().map(e => e.callId), [row.id]);
+    renewed.resolve({ data: { session: { access_token: 'fixture' }, user: { id: 'owner' } }, error: null });
+    await refreshing;
+    await drain();
+    await channel.resultJournal.writing;
+    assert.equal(row.status, 'completed');
+    assert.deepEqual(row.result, { text: row.id });
+    assert.deepEqual(f.entries(), []);
+});
+
+test('a retry interrupted by a session rotation can finish under the same account', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    const row = f.add('rotated');
+    await f.queue(channel, row.id);
+    const held = Promise.withResolvers();
+    f.hooks.beforeWrite = () => held.promise;
+    const batch = channel.flushPendingResultRetries();
+    await drain();
+    const renewed = Promise.withResolvers();
+    renewed.resolve({ data: { session: { access_token: 'fixture', user: { id: 'owner' } } }, error: null });
+    await renew(channel, renewed);
+    assert.equal(f.writes.length, 1, 'no double dispatch while the old request is in flight');
+    held.resolve(Response.json({ message: 'unavailable' }, { status: 502 }));
+    await batch;
+    assert.equal(f.entries()[0].step, 1);
+    f.hooks.beforeWrite = undefined;
+    await channel.flushPendingResultRetries();
+    assert.equal(row.status, 'completed');
+    assert.equal(f.writes.length, 2);
+    assert.deepEqual(f.entries(), []);
+});
+
+test('a different account returned during renewal stops delivery and keeps the original queue', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    channel.setOffline = async () => {};
+    const row = f.add('owner-only');
+    await f.queue(channel, row.id);
+    const renewed = Promise.withResolvers();
+    renewed.resolve({ data: { session: { access_token: 'fixture', user: { id: 'different' } } }, error: null });
+    await renew(channel, renewed);
+    await channel.flushPendingResultRetries();
+    assert.equal(channel.sessionLost, true);
+    assert.equal(f.writes.length, 0);
+    assert.equal(row.status, 'executing');
+    assert.deepEqual(f.entries().map(e => e.callId), [row.id]);
 });
