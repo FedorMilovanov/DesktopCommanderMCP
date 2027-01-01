@@ -49,6 +49,7 @@ function makeClient({ rows = [], onUpdate, staleSelects = 0 } = {}) {
       select(columns) { mode = 'select'; selectColumns = columns; return builder; },
       update(values, updateOptions) { mode = 'update'; payload = values; options = updateOptions; return builder; },
       eq(key, value) { filters[key] = value; return builder; },
+      abortSignal(signal) { assert.ok(signal instanceof AbortSignal); return builder; },
       then(resolve, reject) {
         if (mode === 'update') {
           const attempt = calls.filter((call) => call.mode === 'update').length + 1;
@@ -143,7 +144,8 @@ async function runTests() {
     assert.equal(await rc.updateCallResult('never-landed', 'completed', { ok: true }), 'confirmed');
     const updates = client.calls.filter((call) => call.mode === 'update');
     assert.equal(updates.length, 2, 'exactly one retry');
-    assert.equal(updates[0].filters.status, undefined, 'the first attempt is the ordinary write');
+    assert.equal(updates[0].filters.status, 'executing', 'the first write must also protect a terminal row');
+    assert.equal(updates[0].filters.device_id, DEVICE_ID);
     assert.equal(updates[1].filters.status, 'executing');
     assert.deepEqual(updates[1].payload.result, { ok: true }, 'the retry carries the same result');
   }

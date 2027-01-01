@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient, Session, UserResponse, User, RealtimeChannel } from '@supabase/supabase-js';
-import fs from 'fs';
+import { ResultRetryJournal, type ResultRetry, type RetryScope } from './result-retry-journal.js';
 import { captureRemote } from '../utils/capture.js';
 import { observeTransport } from './transport-telemetry.js';
 import { RealtimeHealthTelemetry } from './realtime-health-telemetry.js';
@@ -144,6 +144,8 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+// A stalled result request must reach the retry path before fetch's multi-minute default timeout.
+const RESULT_REQUEST_TIMEOUT_MS = 30_000;
 // Delayed result-write retries after an ambiguous outcome: a network
 // partition can outlast the immediate retry, and the completed tool's result
 // is already computed — compare-and-set rewrites 30 s, ~4 min and ~15 min
@@ -279,28 +281,12 @@ export class RemoteChannel {
     private handlingSignedOut = false;
     /** Delays before the bounded delayed result-write retries; tests shorten them. */
     private resultWriteRetryDelaysMs = [RESULT_WRITE_RETRY_DELAY_MS, RESULT_WRITE_RETRY_SECOND_DELAY_MS, RESULT_WRITE_RETRY_THIRD_DELAY_MS];
-    /** Scheduled delayed result-write retries by call id, flushed early on reconnect. */
-    private pendingResultRetries = new Map<string, {
-        status: string;
-        result: unknown;
-        errorMessage: string | null;
-        expectedStatus?: string;
-        step: number;
-        generation: number;
-        timer: NodeJS.Timeout;
-    }>();
-    /** Retries dropped from the in-memory schedule without a terminal write
-     * (ownership fence, stopping guards) but kept in the on-disk journal for
-     * the real owner / next process. The map semantics stay exactly as
-     * before journaling: a fire always removes its entry from the schedule. */
-    private journaledRetries = new Map<string, {
-        status: string;
-        result: unknown;
-        errorMessage: string | null;
-        expectedStatus?: string;
-        step: number;
-    }>();
-    private resultRetryJournalRestored = false;
+    // Timers are consumed at dispatch. The durable set includes queued AND in-flight
+    // writes so a different call finishing cannot erase an outstanding result.
+    private pendingResultRetries = new Map<string, ResultRetry & { generation: number; timer?: NodeJS.Timeout }>();
+    private journaledRetries = new Map<string, ResultRetry>();
+    private resultJournal?: ResultRetryJournal;
+    private projectUrl = '';
     private mqttReceiver: MqttTransport | null = null;
     private mqttReady = false;
     private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
@@ -382,6 +368,7 @@ export class RemoteChannel {
         // autoRefreshToken:false — we drive refresh ourselves (startTokenRefresh(),
         // see TOKEN_REFRESH_INTERVAL_MS) instead of auth-js's local-clock-driven
         // ticker. clockAwareFetch — see the clock-skew correction block above.
+        this.projectUrl = url;
         this.client = createClient(url, key, {
             auth: { autoRefreshToken: false },
             global: { fetch: clockAwareFetch },
@@ -1277,9 +1264,8 @@ export class RemoteChannel {
     /**
      * Startup-only recovery for calls a previous process of this device claimed
      * but never terminalized. A row left `executing` past its own `timeout_at`
-     * has no result: the writer is gone and the hosted deadline has passed, so
-     * the caller would otherwise wait out the full timeout for an answer that
-     * cannot arrive.
+     * may have a computed result in the retry journal. Give that result
+     * priority over a synthetic failure, even while its PATCH is outstanding.
      *
      * The write is a compare-and-set on `status = 'executing'`, so it can never
      * overwrite a `completed`/`failed` row that a late write or the backend
@@ -1291,9 +1277,10 @@ export class RemoteChannel {
      * by a live process is that process's in-flight call, not stale work.
      */
     async recoverStaleExecutingCalls(): Promise<void> {
-        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
-            return;
-        }
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()
+            || (this.ownershipGuard && !(await this.ownsInstance()))) return;
+        // A failed disk read is not proof that no computed results exist.
+        if (!this.restorePendingResultRetries()) return;
 
         let stale: { id: string; device_id: string; tool_name: string; created_at: string; timeout_at: string }[];
         try {
@@ -1304,7 +1291,8 @@ export class RemoteChannel {
                 .eq('status', 'executing')
                 .lt('timeout_at', 'now')
                 .order('created_at', { ascending: true })
-                .limit(PENDING_RECOVERY_BATCH_SIZE);
+                .limit(PENDING_RECOVERY_BATCH_SIZE)
+                .abortSignal(this.resultRequestSignal());
             if (error) {
                 console.error('[DEBUG] Failed to query stale executing calls at startup:', error.message);
                 await captureRemote('remote_channel_stale_executing_recovery_error', {
@@ -1337,6 +1325,7 @@ export class RemoteChannel {
 
         const message = 'Device restarted before the result could be saved; the tool may have already run.';
         for (const row of stale) {
+            if (this.journaledRetries.has(row.id)) continue;
             if (!this.canRecoverPendingCalls()) {
                 break;
             }
@@ -1348,7 +1337,7 @@ export class RemoteChannel {
                 deviceId: row.device_id,
                 userId: this.user?.id,
             });
-            const outcome = await this.updateCallResult(row.id, 'failed', null, message, { expectedStatus: 'executing' });
+            const outcome = await this.updateCallResult(row.id, 'failed', null, message);
             if (outcome !== 'confirmed') {
                 // 'not_applied' means another writer terminalized it first; anything
                 // else is ambiguous and is left for the backend reconciliation policy.
@@ -1680,21 +1669,16 @@ export class RemoteChannel {
 
     async updateCallResult(
         callId: string,
-        status: string,
-        result: any = null,
+        status: ResultRetry['status'],
+        result: unknown = null,
         errorMessage: string | null = null,
-        options?: { expectedStatus?: string; delayedRetry?: number },
+        options: { delayedRetry?: number; generation?: number } = {},
     ): Promise<'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejection_reported'> {
         if (!this.client) {
             throw new Error('Client not initialized');
         }
-        // A delayed retry re-enters here in the RC stack. Fence that boundary too:
-        // a stale owner must not PATCH a shared call row after losing its profile.
-        if (this.ownershipGuard && !(await this.ownsInstance())) {
-            throw Object.assign(new Error('Remote device profile ownership lost; result write skipped'), {
-                code: 'REMOTE_DEVICE_OWNERSHIP_LOST',
-            });
-        }
+        const generation = options.generation ?? this.authGeneration;
+        await this.checkResultWriter(generation);
         // The DB terminal-status trigger stamps completed_at using PostgreSQL
         // time. Do not send a device-generated timestamp.
         const updateData: { status: string; result?: unknown; error_message?: string } = { status };
@@ -1745,12 +1729,12 @@ export class RemoteChannel {
         let attempt = 0;
         for (;;) {
             attempt++;
+            if (attempt > 1) {
+                try { await this.checkResultWriter(generation); }
+                catch (error) { finishWrite('unknown'); throw error; }
+            }
             try {
-                response = await this.attemptCallResultWrite(
-                    callId,
-                    updateData,
-                    attempt === 1 ? options : { expectedStatus: 'executing' },
-                );
+                response = await this.attemptCallResultWrite(callId, updateData);
             } catch (writeError: any) {
                 const rowStatus = await this.readCallStatus(callId);
                 if (attempt === 1 && rowStatus === 'executing') {
@@ -1760,7 +1744,7 @@ export class RemoteChannel {
                 const classified = classifyAmbiguousResultWrite(status, rowStatus);
                 finishWrite(classified);
                 if (classified === 'unknown') {
-                    this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+                    await this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options.delayedRetry, generation);
                     console.error('[DEBUG] Result write outcome unknown (transport failure).');
                     await captureRemote('remote_channel_update_call_result_unknown', {
                         outcome: 'unknown',
@@ -1799,18 +1783,13 @@ export class RemoteChannel {
                     const fallbackMessage = httpStatus === 413
                         ? 'Result too large to store'
                         : 'Result could not be stored (PostgreSQL 22P05)';
-                    // The fallback is a compare-and-set like every other
-                    // terminal write: the row only reaches it from a gateway
-                    // rejection that committed nothing, so it must still be
-                    // `executing` (or in the caller's expected state) — and if
-                    // another writer terminalized it in the meantime, this
-                    // write must match nothing instead of overwriting them.
+                    // The receipt uses the same ownership, row condition and remaining retry budget.
                     const fallback = await this.updateCallResult(
                         callId,
                         'failed',
                         null,
                         fallbackMessage,
-                        { expectedStatus: options?.expectedStatus ?? 'executing' },
+                        { delayedRetry: options.delayedRetry, generation },
                     );
                     return fallback === 'confirmed' ? 'rejection_reported' : fallback;
                 }
@@ -1831,7 +1810,7 @@ export class RemoteChannel {
                 continue;
             }
             finishWrite('unknown');
-            this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+            await this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options.delayedRetry, generation);
             console.error('[DEBUG] Failed to update call result; HTTP:', httpStatus);
             await captureRemote('remote_channel_update_call_result_error', {
                 outcome: 'unknown',
@@ -1868,40 +1847,49 @@ export class RemoteChannel {
             finishWrite('not_applied');
             return 'not_applied';
         }
-        this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options);
+        await this.scheduleDelayedResultRetry(callId, status, result, errorMessage, options.delayedRetry, generation);
         finishWrite('unconfirmed');
         return 'unconfirmed';
     }
 
-    /**
-     * One result PATCH. A caller that knows the row must still be in a given
-     * state makes the write a compare-and-set, so a concurrent or late terminal
-     * write can never be overwritten.
-     */
+    private async checkResultWriter(generation: number): Promise<void> {
+        if (this.ownershipGuard && !(await this.ownsInstance())) {
+            throw Object.assign(new Error('Remote device profile ownership lost; result write skipped'), {
+                code: 'REMOTE_DEVICE_OWNERSHIP_LOST',
+            });
+        }
+        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            throw new Error('Remote session changed; result write skipped');
+        }
+    }
+
+    private resultRequestSignal(): AbortSignal {
+        return AbortSignal.timeout(RESULT_REQUEST_TIMEOUT_MS);
+    }
+
+    /** All terminal transitions, including the first response, start with our own executing row. */
     private async attemptCallResultWrite(
         callId: string,
         updateData: { status: string; result?: unknown; error_message?: string },
-        options?: { expectedStatus?: string },
     ): Promise<{ error: any; count: number | null; status: number }> {
-        const update = this.client!
+        return this.client!
             .from('mcp_remote_calls')
             .update(updateData, { count: 'exact' })
-            .eq('id', callId);
-        if (options?.expectedStatus) update.eq('status', options.expectedStatus);
-        return update;
+            .eq('id', callId)
+            .eq('device_id', this.deviceId)
+            .eq('status', 'executing')
+            .abortSignal(this.resultRequestSignal());
     }
 
-    /**
-     * The call row's current status, or null when it cannot be read. Read-only:
-     * after an ambiguous write it is the only way to tell a lost acknowledgement
-     * (the write committed) from one that never landed.
-     */
+    /** A lost acknowledgement and a lost write are distinct only when we can read the row. */
     private async readCallStatus(callId: string): Promise<string | null> {
         try {
             const { data, error } = await this.client!
                 .from('mcp_remote_calls')
                 .select('status')
-                .eq('id', callId);
+                .eq('id', callId)
+                .eq('device_id', this.deviceId)
+                .abortSignal(this.resultRequestSignal());
             if (error) return null;
             const row = Array.isArray(data) ? data[0] as { status?: unknown } | undefined : undefined;
             return row && typeof row.status === 'string' ? row.status : null;
@@ -1910,216 +1898,113 @@ export class RemoteChannel {
         }
     }
 
-    /**
-     * Schedule the next bounded delayed result-write retry for an ambiguous
-     * outcome (`unknown`/`unconfirmed`): the immediate attempt and its one
-     * retry both failed, most likely because the transport is down, and the
-     * computed result would otherwise be lost when the backend sweep
-     * terminalizes the still-`executing` row. Each delayed rewrite is a
-     * compare-and-set on the expected status (default `executing`), so it can
-     * never overwrite a terminal row, and it carries the identical payload,
-     * so it is idempotent even if an earlier attempt had in fact committed.
-     * Bounded by the step list (`resultWriteRetryDelaysMs`): `delayedRetry`
-     * counts the delayed attempts already fired, and the series stops at the
-     * end of the list — a dead transport produces at most eight PATCHes total.
-     * A step is dropped silently if the channel is shutting down, signed out,
-     * or on a new auth generation by the time it fires — the backend
-     * reconciliation owns the row from there. Deterministic rejections never
-     * schedule: the payload, not the transport, is the problem. The timer is
-     * unref'd so a pending retry never keeps a dying process alive.
-     */
-    private scheduleDelayedResultRetry(
+    /** Retry only the response. A timer or a reconnect may consume each scheduled slot once. */
+    private async scheduleDelayedResultRetry(
         callId: string,
-        status: string,
+        status: ResultRetry['status'],
         result: unknown,
         errorMessage: string | null,
-        options?: { expectedStatus?: string; delayedRetry?: number },
-    ): void {
-        const step = options?.delayedRetry ?? 0;
-        if (step >= this.resultWriteRetryDelaysMs.length) return;
-        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
-        if (this.pendingResultRetries.has(callId)) return;
-        const entry = {
-            status,
-            result,
-            errorMessage,
-            expectedStatus: options?.expectedStatus,
-            step,
-            generation: this.authGeneration,
-            timer: undefined as unknown as NodeJS.Timeout,
-        };
-        entry.timer = setTimeout(() => this.firePendingResultRetry(callId), this.resultWriteRetryDelaysMs[step]);
-        entry.timer.unref?.();
-        this.pendingResultRetries.set(callId, entry);
-        this.persistPendingResultRetries();
+        step = 0,
+        generation = this.authGeneration,
+        verifyRow = false,
+    ): Promise<void> {
+        if (step >= this.resultWriteRetryDelaysMs.length || !this.client || this.shuttingDown
+            || this.sessionLost || this.handlingSignedOut || generation !== this.authGeneration) return;
+        this.restorePendingResultRetries();
+        if (this.pendingResultRetries.has(callId) || (step === 0 && this.journaledRetries.has(callId))) return;
+        const entry = { callId, status, result, errorMessage, step, verifyRow };
+        const timer = setTimeout(() => { void this.firePendingResultRetry(callId); }, this.resultWriteRetryDelaysMs[step]);
+        timer.unref?.();
+        this.journaledRetries.set(callId, entry);
+        this.pendingResultRetries.set(callId, { ...entry, generation, timer });
+        await this.persistPendingResultRetries();
     }
 
-    /** Fire one scheduled delayed retry now (timer expiry or reconnect flush). */
-    private firePendingResultRetry(callId: string): void {
-        const entry = this.pendingResultRetries.get(callId);
-        if (!entry) return;
-        // The schedule slot is released before any write attempt (the
-        // ownership-fence contract). The journal lags deliberately: it only
-        // drops the entry on a terminal outcome below, so a crash mid-PATCH
-        // leaves it journaled and the compare-and-set refire stays safe.
+    private async firePendingResultRetry(callId: string): Promise<void> {
+        const scheduled = this.pendingResultRetries.get(callId);
+        const entry = this.journaledRetries.get(callId);
+        if (!scheduled || !entry) return;
         this.pendingResultRetries.delete(callId);
-        clearTimeout(entry.timer);
-        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
-            // Cannot write from this instance right now: keep the computed
-            // result journaled for the next flush/process instead of dropping.
-            this.retainJournaledRetry(callId, entry);
-            return;
-        }
-        if (entry.generation !== this.authGeneration) {
-            // Stale within this process across a re-auth: dropped by design.
-            this.journaledRetries.delete(callId);
-            this.persistPendingResultRetries();
-            return;
-        }
-        void this.updateCallResult(callId, entry.status, entry.result, entry.errorMessage, {
-            expectedStatus: entry.expectedStatus ?? 'executing',
-            delayedRetry: entry.step + 1,
-        }).then((outcome) => {
-            if (outcome === 'unknown' || outcome === 'unconfirmed') {
-                // updateCallResult schedules the next step itself (the map
-                // slot is free); arm it here only if it could not.
-                if (!this.pendingResultRetries.has(callId)) {
-                    this.scheduleDelayedResultRetry(callId, entry.status, entry.result, entry.errorMessage, {
-                        expectedStatus: entry.expectedStatus,
-                        delayedRetry: entry.step + 1,
-                    });
+        clearTimeout(scheduled.timer);
+        if (!this.client || this.shuttingDown || this.sessionLost || this.handlingSignedOut
+            || scheduled.generation !== this.authGeneration || !this.matchesResultScope()) return;
+
+        try {
+            const generation = scheduled.generation;
+            if (entry.verifyRow) {
+                // v1 snapshots predate profile binding. Do not send the payload until
+                // the authenticated device can actually see its own executing row.
+                await this.checkResultWriter(generation);
+                const status = await this.readCallStatus(callId);
+                if (status === null) {
+                    await this.scheduleDelayedResultRetry(callId, entry.status, entry.result,
+                        entry.errorMessage, entry.step + 1, generation, true);
                 }
-                return;
+                if (status !== 'executing') {
+                    await this.finishResultRetry(entry);
+                    return;
+                }
             }
-            // Terminal (confirmed / not-applied / rejection reported): the
-            // journal entry is done.
-            this.journaledRetries.delete(callId);
-            this.persistPendingResultRetries();
-        }).catch(() => {
-            // The ownership fence (or a missing client) threw before any
-            // PATCH: nothing was written. Retain journaled-only so the real
-            // owner — this process after a restart, if ownership returns —
-            // can still land the computed result.
-            this.retainJournaledRetry(callId, entry);
-        });
+            await this.updateCallResult(callId, entry.status, entry.result, entry.errorMessage, {
+                delayedRetry: entry.step + 1, generation,
+            });
+            // An ambiguous outcome installs its own successor before returning.
+            // If none exists the write is terminal, rejected, or out of attempts.
+            await this.finishResultRetry(entry);
+        } catch {
+            // Ownership loss must not even refresh the file. The next owner
+            // already has the last durable snapshot, possibly a newer one.
+        }
     }
 
-    private serializeRetryEntryForJournal(callId: string, entry: {
-        status: string;
-        result: unknown;
-        errorMessage: string | null;
-        expectedStatus?: string;
-        step: number;
-    }) {
-        return {
-            callId,
-            status: entry.status,
-            result: entry.result ?? null,
-            errorMessage: entry.errorMessage ?? null,
-            expectedStatus: entry.expectedStatus,
-            step: entry.step,
-        };
+    private async finishResultRetry(entry: ResultRetry): Promise<void> {
+        if (this.journaledRetries.get(entry.callId) !== entry || this.shuttingDown
+            || this.sessionLost || this.handlingSignedOut) return;
+        this.journaledRetries.delete(entry.callId);
+        await this.persistPendingResultRetries();
     }
 
-    /** Keep a fenced/guarded retry in the on-disk journal (only), for the real owner. */
-    private retainJournaledRetry(callId: string, entry: {
-        status: string;
-        result: unknown;
-        errorMessage: string | null;
-        expectedStatus?: string;
-        step: number;
-    }): void {
-        this.journaledRetries.set(callId, {
-            status: entry.status,
-            result: entry.result,
-            errorMessage: entry.errorMessage,
-            expectedStatus: entry.expectedStatus,
-            step: entry.step,
-        });
-        this.persistPendingResultRetries();
-    }
-
-    /**
-     * Fire every pending delayed result-write retry immediately. Called when
-     * recovery starts (reconnect/startup): the transport just came back, so
-     * computed results should not wait out their remaining retry delays.
-     * Guards in the fire path still drop entries the channel can no longer
-     * write for; an empty map is the common case and costs nothing.
-     */
+    /** Reconnect is an early wake-up. A periodic pending-call sweep must not spend retry slots. */
     private flushPendingResultRetries(): void {
         this.restorePendingResultRetries();
         for (const callId of [...this.pendingResultRetries.keys()]) {
-            this.firePendingResultRetry(callId);
+            void this.firePendingResultRetry(callId);
         }
     }
 
-    /**
-     * Mirror the in-memory pending-retry map to disk (atomic tmp+rename).
-     * The map alone dies with the process: a crash, reboot, or update inside
-     * the retry window would lose a computed result forever and strand its
-     * row in `executing` until the backend sweep times it out. The journal
-     * is at-least-once by design — a crash mid-PATCH leaves the entry in
-     * place, and the compare-and-set write makes the refire safe. Failures
-     * here never break the write path: in-memory retries continue regardless.
-     */
-    private persistPendingResultRetries(): void {
-        if (!this.pendingResultRetryJournalPath) return;
-        try {
-            // Scheduled entries plus journaled-only retentions (fenced writes
-            // that left the in-memory schedule but are not terminal yet).
-            const byCallId = new Map<string, ReturnType<RemoteChannel['serializeRetryEntryForJournal']>>();
-            for (const [callId, entry] of this.journaledRetries) byCallId.set(callId, this.serializeRetryEntryForJournal(callId, entry));
-            for (const [callId, entry] of this.pendingResultRetries) byCallId.set(callId, this.serializeRetryEntryForJournal(callId, entry));
-            const entries = [...byCallId.values()];
-            const tmp = `${this.pendingResultRetryJournalPath}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }));
-            fs.renameSync(tmp, this.pendingResultRetryJournalPath);
-        } catch (error: any) {
-            console.error('[DEBUG] Failed to persist pending result retries:', error?.message);
-        }
+    private resultScope(): RetryScope | undefined {
+        if (!this.deviceId || !this.user?.id) return;
+        return { server: this.enrollment?.serverUrl ?? '', project: this.projectUrl,
+            deviceId: this.deviceId, userId: this.user.id };
     }
 
-    /**
-     * Load journaled retries left by a previous process (once per instance,
-     * at the first flush — startup or reconnect). Restored entries join the
-     * map dormant and are fired by that same flush; their writes pass the
-     * same guards and ownership fence as any other result write. A corrupt
-     * journal is moved aside and ignored, never blocking startup.
-     */
-    private restorePendingResultRetries(): void {
-        if (this.resultRetryJournalRestored || !this.pendingResultRetryJournalPath) return;
-        this.resultRetryJournalRestored = true;
-        let parsed: any;
-        try {
-            parsed = JSON.parse(fs.readFileSync(this.pendingResultRetryJournalPath, 'utf8'));
-        } catch (error: any) {
-            if (error?.code !== 'ENOENT') {
-                console.error('[DEBUG] Pending result-retry journal unreadable; starting clean:', error?.message);
-                try { fs.renameSync(this.pendingResultRetryJournalPath, `${this.pendingResultRetryJournalPath}.corrupt`); } catch { /* best effort */ }
-            }
-            return;
+    private matchesResultScope(): boolean {
+        const scope = this.resultScope();
+        return !this.resultJournal || (!!scope && this.resultJournal.matches(scope));
+    }
+
+    private async persistPendingResultRetries(): Promise<void> {
+        if (!this.resultJournal || (this.ownershipGuard && !(await this.ownsInstance()))) return;
+        // Take the snapshot after the asynchronous check, never before it.
+        if (this.matchesResultScope()) this.resultJournal.save(this.journaledRetries.values());
+    }
+
+    /** Load before the first local enqueue as well as startup recovery and reconnect. */
+    private restorePendingResultRetries(): boolean {
+        if (!this.pendingResultRetryJournalPath) return true;
+        if (this.resultJournal) return this.matchesResultScope();
+        const scope = this.resultScope();
+        if (!scope) return false;
+        const journal = new ResultRetryJournal(this.pendingResultRetryJournalPath, scope);
+        const entries = journal.load(this.resultWriteRetryDelaysMs.length);
+        if (!entries) return false;
+        this.resultJournal = journal;
+        for (const entry of entries) {
+            if (this.journaledRetries.has(entry.callId)) continue;
+            this.journaledRetries.set(entry.callId, entry);
+            this.pendingResultRetries.set(entry.callId, { ...entry, generation: this.authGeneration });
         }
-        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
-        let restored = 0;
-        for (const raw of entries.slice(0, 1000)) {
-            if (!raw || typeof raw.callId !== 'string' || typeof raw.status !== 'string') continue;
-            const step = Number.isInteger(raw.step) && raw.step >= 0 ? raw.step : 0;
-            if (step >= this.resultWriteRetryDelaysMs.length) continue;
-            if (this.pendingResultRetries.has(raw.callId)) continue;
-            this.pendingResultRetries.set(raw.callId, {
-                status: raw.status,
-                result: raw.result ?? null,
-                errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : null,
-                expectedStatus: typeof raw.expectedStatus === 'string' ? raw.expectedStatus : undefined,
-                step,
-                generation: this.authGeneration,
-                timer: undefined as unknown as NodeJS.Timeout,
-            });
-            restored++;
-        }
-        if (restored > 0) {
-            console.log(`[DEBUG] Restored ${restored} journaled result-write retr${restored === 1 ? 'y' : 'ies'} from previous process`);
-        }
+        return true;
     }
 
     /**

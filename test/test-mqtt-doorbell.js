@@ -147,7 +147,13 @@ function fixture({ failClaims = 0 } = {}) {
                             Object.assign(row, update);
                             return { data: [{ ...row }], error: null };
                         }
-                        if (row && update) Object.assign(row, update);
+                        if (row && update) {
+                            assert.equal(filters.status, 'executing');
+                            assert.equal(filters.device_id, row.device_id);
+                            assert.equal(row.status, 'executing');
+                            Object.assign(row, update);
+                            return { count: 1, error: null };
+                        }
                         return { data: selected ? row : null, error: null };
                     }).then(resolve, reject);
                 },
@@ -280,6 +286,7 @@ try {
         ['mqtt-failure', 'failed', null, 'bad\u0000message'],
     ]) {
         f.add(id);
+        f.rows.get(id).status = 'executing';
         await f.channel.updateCallResult(id, status, result, error);
         const expected = status === 'completed'
             ? { status, result: { content: [{ type: 'text', text: 'ab' }] } }

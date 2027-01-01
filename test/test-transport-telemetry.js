@@ -173,11 +173,12 @@ try {
     const writes = [];
     const writePayloads = [];
     channel.client = { from: () => ({
-        select: () => ({ eq: async () => ({ data: [], error: null }) }),
+        select: () => ({ eq() { return this; }, abortSignal: async () => ({ data: [], error: null }) }),
         update: (payload, options) => {
             const filters = {};
             const builder = {
                 eq(key, value) { filters[key] = value; return builder; },
+                abortSignal(signal) { assert.ok(signal instanceof AbortSignal); return builder; },
                 then(resolve, reject) {
                     const id = filters.id;
                     assert.equal(options?.count, 'exact');
@@ -281,16 +282,24 @@ try {
 
     // A response can be lost after the server commits. The client must not
     // overwrite that successful result with a second terminal PATCH.
+    const resultClient = send => ({
+        from: () => ({
+            update: (payload, options) => ({
+                eq() { return this; },
+                abortSignal: async () => send(payload, options),
+            }),
+        }),
+    });
     const ambiguousWrites = [];
     const ambiguousPayloads = [];
     let persistedStatus = 'executing';
-    channel.client = { from: () => ({ update: (payload, options) => ({ eq: async () => {
+    channel.client = resultClient((payload, options) => {
         assert.equal(options?.count, 'exact');
         ambiguousWrites.push(payload.status);
         ambiguousPayloads.push({ ...payload });
         persistedStatus = payload.status;
         return { error: { message: 'fetch failed' }, count: null, status: 0 };
-    } }) }) };
+    });
     assert.equal(await channel.updateCallResult('lost-response', 'completed', { ok: true }), 'unknown');
     assert.deepEqual(ambiguousWrites, ['completed']);
     assert.deepEqual(ambiguousPayloads[0].result, { ok: true },
@@ -299,10 +308,10 @@ try {
 
     // A rejected fetch promise is also ambiguous and must not trigger fallback.
     const rejectedWrites = [];
-    channel.client = { from: () => ({ update: ({ status }) => ({ eq: async () => {
+    channel.client = resultClient(({ status }) => {
         rejectedWrites.push(status);
         throw new TypeError('fetch failed');
-    } }) }) };
+    });
     assert.equal(await channel.updateCallResult('rejected-fetch', 'completed', { ok: true }), 'unknown');
     assert.deepEqual(rejectedWrites, ['completed']);
     await waitUntil(() => sent.some(body => body.events.some(event => event.name === 'remote_channel_update_call_result_unknown')),
@@ -316,33 +325,33 @@ try {
     // A completed HTTP 5xx response is also ambiguous: the backend may have
     // committed before an intermediary failed the response.
     const serverErrorWrites = [];
-    channel.client = { from: () => ({ update: ({ status }) => ({ eq: async () => {
+    channel.client = resultClient(({ status }) => {
         serverErrorWrites.push(status);
         return { error: { message: 'bad gateway' }, count: null, status: 502 };
-    } }) }) };
+    });
     assert.equal(await channel.updateCallResult('server-error', 'completed', { ok: true }), 'unknown');
     assert.deepEqual(serverErrorWrites, ['completed']);
 
     // A status=0 response with no commit must also remain a single ambiguous
     // attempt; the client cannot infer non-commit from the missing response.
     const noCommitWrites = [];
-    channel.client = { from: () => ({ update: ({ status }) => ({ eq: async () => {
+    channel.client = resultClient(({ status }) => {
         noCommitWrites.push(status);
         return { error: { message: 'fetch failed' }, count: null, status: 0 };
-    } }) }) };
+    });
     assert.equal(await channel.updateCallResult('no-commit-response', 'completed', { ok: true }), 'unknown');
     assert.deepEqual(noCommitWrites, ['completed']);
 
     // If the deterministic-rejection fallback itself loses its response,
     // do not recurse or issue a third terminal write.
     const fallbackWrites = [];
-    channel.client = { from: () => ({ update: ({ status }) => ({ eq: async () => {
+    channel.client = resultClient(({ status }) => {
         fallbackWrites.push(status);
         if (status === 'completed') {
             return { error: { code: '22P05', message: 'invalid JSONB input' }, count: null, status: 400 };
         }
         return { error: { message: 'fetch failed' }, count: null, status: 0 };
-    } }) }) };
+    });
     assert.equal(await channel.updateCallResult('fallback-lost', 'completed', { ok: true }), 'unknown');
     assert.deepEqual(fallbackWrites, ['completed', 'failed']);
 
