@@ -23,6 +23,13 @@ function printRemoteHeader() {
 }
 
 export async function runRemote() {
+    if (process.argv.includes('--health')) {
+        const { readHealth } = await import('../remote-device/recovery-health.js');
+        const status = await readHealth(getRemoteDeviceConfigPath());
+        console.log(JSON.stringify(status));
+        process.exitCode = status.state === 'ready' ? 0 : 1;
+        return;
+    }
     startTerminalTimestamps();
     if (process.argv.includes('--help') || process.argv.includes('-h')) {
         console.log(`Desktop Commander Remote MCP device
@@ -31,6 +38,7 @@ Usage:
   desktop-commander remote [options]
 
 Options:
+  --health              Print local queue and connector health as JSON and exit
   --supervise           Restart a crashed connector in this terminal (up to three retries)
   --logout              Revoke this device and remove saved credentials
   --report              Save a diagnostics zip for support, send it, and exit
@@ -42,10 +50,10 @@ Options:
   -h, --help             Show this help
 
 Examples:
-  npx @wonderwhy-er/desktop-commander@latest remote
-  npx @wonderwhy-er/desktop-commander@latest remote --debug
-  npx @wonderwhy-er/desktop-commander@latest remote --logout
-  npx @wonderwhy-er/desktop-commander@latest remote --report
+  node dist/index.js remote
+  node dist/index.js remote --debug
+  node dist/index.js remote --logout
+  node dist/index.js remote --report
 
 Note:
   --logout requires the backend to confirm device and MQTT certificate revocation.
@@ -131,5 +139,6 @@ Note:
         exitProcess(1);
         return;
     }
+    device.monitorHealth();
     if (supervised && process.connected) process.send?.('remote-started', () => {});
 }

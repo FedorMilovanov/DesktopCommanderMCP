@@ -12,6 +12,7 @@
  * never overwrite a terminal row.
  */
 
+import { readSnapshot } from '../dist/remote-device/windows-journal.js';
 import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
@@ -497,7 +498,7 @@ async function runTests() {
     before.resultWriteRetryDelaysMs = [60_000, 240_000, 900_000];
 
     assert.equal(await before.updateCallResult('restart-rescue', 'completed', { ok: true }), 'unknown');
-    const journaled = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+    const journaled = readSnapshot(fs.readFileSync(journalPath, 'utf8'));
     assert.equal(journaled.entries.length, 1, 'the pending retry must be journaled when scheduled');
     assert.equal(journaled.entries[0].callId, 'restart-rescue');
     assert.deepEqual(journaled.entries[0].result, { ok: true });
@@ -514,12 +515,12 @@ async function runTests() {
     const after = makeRemoteChannel(liveClient, journalPath);
     let executions = 0;
     after.onToolCall = () => { executions++; };
-    after.flushPendingResultRetries(); // startup: restore + flush
+    await after.flushPendingResultRetries(); // startup: restore + flush
     await sleep(200);
     assert.equal(rows[0].status, 'completed', 'the restored retry must land the computed result after restart');
     assert.deepEqual(rows[0].result, { ok: true });
     assert.equal(executions, 0, 'restoring a result must never re-execute the tool');
-    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 0,
+    assert.equal(readSnapshot(fs.readFileSync(journalPath, 'utf8')).entries.length, 0,
       'a landed result must leave the journal');
   }
 
@@ -555,7 +556,7 @@ async function runTests() {
     assert.equal(liveClient.calls.filter((call) => call.mode === 'update').length, 0,
       'a non-owner must not PATCH restored results');
     assert.equal(rows[0].status, 'executing');
-    assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries.length, 1,
+    assert.equal(readSnapshot(fs.readFileSync(journalPath, 'utf8')).entries.length, 1,
       'fenced entries must stay journaled for the real owner');
   }
 

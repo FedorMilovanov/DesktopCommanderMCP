@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Real connector, local MCP, and HTTP reads. Only the hosted service and input files are stand-ins.
+import { readSnapshot } from '../dist/remote-device/windows-journal.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -25,7 +26,7 @@ export default async function runTests() {
     let device;
     const pending = () => {
         if (!fs.existsSync(journal)) return [];
-        return JSON.parse(fs.readFileSync(journal, 'utf8')).entries.map(entry => entry.callId).sort();
+        return readSnapshot(fs.readFileSync(journal, 'utf8')).entries.map(entry => entry.callId).sort();
     };
     async function runUntil(predicate) {
         device = startDevice(env);

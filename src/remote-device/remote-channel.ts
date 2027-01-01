@@ -355,6 +355,29 @@ export class RemoteChannel {
     private tokenRefreshInterval: NodeJS.Timeout | null = null;
     private pendingSweepInterval: NodeJS.Timeout | null = null;
     private pendingSweepInFlight = false;
+    private readonly activeCalls = new Set<{ since: number }>();
+    private dispatchedCalls = 0;
+    private confirmedResults = 0;
+    private exhaustedResults = 0;
+    private lastScanAt = 0;
+    private pendingAtLastScan = 0;
+    private scanTimeouts = 0;
+
+    health() {
+        let oldestActiveMs = 0;
+        for (const call of this.activeCalls) oldestActiveMs = Math.max(oldestActiveMs, performance.now() - call.since);
+        return {
+            joined: this.channel?.state === 'joined', executor: this.localExecutorProbe(),
+            session: !this.sessionLost && !this.handlingSignedOut, ready: this.isReachable(),
+            active: this.activeCalls.size, oldestActiveMs: Math.round(oldestActiveMs),
+            dispatched: this.dispatchedCalls, confirmed: this.confirmedResults,
+            pendingResults: this.journaledRetries.size,
+            inFlight: Math.max(0, this.journaledRetries.size - this.pendingResultRetries.size),
+            exhausted: this.exhaustedResults,
+            journalError: !!this.pendingResultRetryJournalPath && (!this.resultJournal || this.resultJournal.degraded),
+            lastScanAt: this.lastScanAt, pendingAtLastScan: this.pendingAtLastScan, scanTimeouts: this.scanTimeouts,
+        };
+    }
     private pendingSweepDeadlineMs = PENDING_SWEEP_DEADLINE_MS;
 
     private _user: User | null = null;
@@ -1244,6 +1267,8 @@ export class RemoteChannel {
             return;
         }
 
+        this.lastScanAt = new Date().getTime();
+        this.pendingAtLastScan = pending?.length ?? 0;
         if (!pending?.length) return;
 
         console.log(`♻️  Recovering ${pending.length} pending remote call${pending.length === 1 ? '' : 's'} ${reason}`);
@@ -1362,9 +1387,12 @@ export class RemoteChannel {
      * and an unhandled rejection terminates the process. */
     private dispatchToolCall(payload: any): void {
         try {
+            this.dispatchedCalls++;
             const maybePromise = this.onToolCall?.(payload) as unknown;
             if (maybePromise instanceof Promise) {
-                maybePromise.catch((e: any) => {
+                const call = { since: performance.now() };
+                this.activeCalls.add(call);
+                maybePromise.finally(() => this.activeCalls.delete(call)).catch((e: any) => {
                     console.error('[DEBUG] Tool call handler rejected:', e?.message);
                 });
             }
@@ -1722,6 +1750,7 @@ export class RemoteChannel {
         const finishWrite = (outcome: 'confirmed' | 'not_applied' | 'unconfirmed' | 'unknown' | 'rejected') => {
             if (writeFinished) return;
             writeFinished = true;
+            if (outcome === 'confirmed') this.confirmedResults++;
             observeTransport({
                 stage: 'operation_end',
                 operation: 'result_write',
@@ -1939,7 +1968,8 @@ export class RemoteChannel {
         generation = this.authGeneration,
         verifyRow = false,
     ): Promise<void> {
-        if (step >= this.resultWriteRetryDelaysMs.length || !this.client || !this.canQueueResult(generation)) return;
+        if (step >= this.resultWriteRetryDelaysMs.length) { this.exhaustedResults++; return; }
+        if (!this.client || !this.canQueueResult(generation)) return;
         this.restorePendingResultRetries();
         if (this.pendingResultRetries.has(callId) || (step === 0 && this.journaledRetries.has(callId))) return;
         const entry = { callId, status, result, errorMessage, step, verifyRow };
@@ -2239,6 +2269,7 @@ export class RemoteChannel {
         this.pendingSweepInFlight = true;
         const controller = new AbortController();
         const deadline = setTimeout(() => {
+            this.scanTimeouts++;
             console.error(`[DEBUG] Pending sweep exceeded ${this.pendingSweepDeadlineMs} ms; aborting the scan`);
             controller.abort();
         }, this.pendingSweepDeadlineMs);

@@ -1,3 +1,4 @@
+import { protectJournal, readSnapshot } from './windows-journal.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { writeFileAtomic } from '../utils/atomic-write.js';
@@ -27,6 +28,8 @@ function sameScope(a: RetryScope | undefined, b: RetryScope): boolean {
 
 /** One atomic snapshot per device profile. The caller checks the profile lease before saving. */
 export class ResultRetryJournal {
+    private writeFailed = false;
+    get degraded(): boolean { return this.writeFailed; }
     private preserveAs?: 'corrupt' | 'foreign';
 
     constructor(private readonly file: string, private readonly scope: RetryScope) {}
@@ -48,6 +51,13 @@ export class ResultRetryJournal {
         let data;
         try {
             data = JSON.parse(contents);
+            if (data?.version === 3) {
+                try { data = readSnapshot(contents); }
+                catch {
+                    console.error('[Remote] Protected journal unavailable. Original file retained.');
+                    return null;
+                }
+            }
         } catch {
             // Do not log parsing errors. Their messages can contain fragments of a private result.
         }
@@ -89,9 +99,9 @@ export class ResultRetryJournal {
                 while (this.dirty) {
                     this.dirty = false;
                     try {
-                        await writeFileAtomic(this.file, JSON.stringify({
+                        await writeFileAtomic(this.file, protectJournal(JSON.stringify({
                             version: 2, scope: this.scope, entries: [...entries.values()],
-                        }), {
+                        })), {
                             mode: 0o600,
                             beforeCommit: async () => {
                                 // The disk flush may outlive this process's lease.
@@ -102,7 +112,9 @@ export class ResultRetryJournal {
                                 }
                             },
                         });
+                        this.writeFailed = false;
                     } catch (error: any) {
+                        this.writeFailed = true;
                         console.error('[Remote] Could not persist result retries. Retrying in memory.', error?.code);
                     }
                 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Exercise the real PostgREST builder with a local fetch. No hosted account, network or tool execution.
+import { readSnapshot } from '../dist/remote-device/windows-journal.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,7 +63,7 @@ function fixture(t) {
         if (!rows.has(id)) add(id);
         return channel.scheduleDelayedResultRetry(id, 'completed', { text: id }, null);
     }
-    const entries = () => JSON.parse(fs.readFileSync(journal, 'utf8')).entries;
+    const entries = () => readSnapshot(fs.readFileSync(journal, 'utf8')).entries;
     return { start, add, queue, entries, journal, writes, hooks };
 }
 
@@ -371,4 +372,29 @@ test('a different account returned during renewal stops delivery and keeps the o
     assert.equal(f.writes.length, 0);
     assert.equal(row.status, 'executing');
     assert.deepEqual(f.entries().map(e => e.callId), [row.id]);
+});
+
+test('journal at rest protects Windows results and fails closed on damaged ciphertext', async t => {
+    const f = fixture(t);
+    const channel = f.start();
+    await channel.scheduleDelayedResultRetry('one', 'completed', { text: 'private-sentinel' }, null);
+    const raw = fs.readFileSync(f.journal, 'utf8');
+    assert.equal(readSnapshot(raw).entries[0].result.text, 'private-sentinel');
+    const data = JSON.parse(raw);
+    if (process.platform === 'win32') {
+        assert.equal(data.version, 3);
+        assert.equal(raw.includes('private-sentinel'), false);
+        assert.equal(raw.includes('owner'), false);
+        data.tag = Buffer.alloc(16).toString('base64');
+    } else {
+        assert.equal(data.version, 2);
+        data.version = 3;
+    }
+    const damaged = JSON.stringify(data);
+    fs.writeFileSync(f.journal, damaged);
+    assert.throws(() => readSnapshot(damaged));
+    const recovered = f.start();
+    await f.queue(recovered, 'other');
+    assert.equal(fs.readFileSync(f.journal, 'utf8'), damaged);
+    assert.equal(f.writes.length, 0);
 });
