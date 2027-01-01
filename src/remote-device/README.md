@@ -109,9 +109,47 @@ If delivery of a computed result is uncertain, the device checks the row and can
 
 ### Local data and rollback
 
-`pending-result-retries.json` lives beside `device.json`. It can contain private tool output or error text in plain JSON, including when session reuse is disabled. Keep it out of tickets and logs. New files use mode `0600` on POSIX. On Windows the profile directory controls access. Version 2 binds entries to the server, project, user and device. An older version 1 entry must first match a readable executing row for this device. Unreadable files are left untouched. A malformed or foreign snapshot is moved aside when a new one is written. Treat those copies as private too.
+`pending-result-retries.json` lives beside `device.json`. It can contain private tool output or error text even when session reuse is disabled. Keep it out of tickets and logs. New files use mode `0600` on POSIX and contain plain JSON. On Windows, new snapshots use AES-256-GCM (version 3). Windows DPAPI protects the data key for the current Windows user. Failure to protect a new snapshot disables that write. A protected file that cannot be decrypted remains in place. Processes running as the same user can still read protected data.
+
+Version 2 binds entries to the server, project, user and device. An older version 1 entry must first match a readable executing row for this device. Existing plain snapshots are protected on their next successful Windows rewrite. A malformed or foreign snapshot can be moved aside. These older copies, tool history and server data are outside this protection.
 
 Before reverting to another build, allow pending results to settle if possible. Stop this process and start the previous launcher. The official build does not replay this fork's journal.
+
+### Queue and process health
+
+Run `node dist/index.js remote --health` from the built checkout. It reads a local snapshot without signing in. The connector writes it every 10 seconds. Only `ready` returns success. The snapshot reports a live connector's PID, active calls, age of the oldest call, dispatch and confirmation counters, pending and in-flight deliveries, exhausted attempts, last pending scan and timeout count. A stale snapshot (over 40 seconds), a scan overdue by more than a minute and a call over two minutes have separate states. A long call can be legitimate. This command never cancels a call. Counters restart with the connector.
+
+### Windows logon and rollback
+
+The opt-in [Windows control script](../../scripts/remote/windows-rc.ps1) supports an existing single-user, limited, interactive logon task named `Remote Desktop Commander` with duplicate starts disabled. It expects the original `%LOCALAPPDATA%\RemoteDesktopCommander\start-remote.ps1` action and the existing official package under `clean-install\node_modules`. Keep that installation available. It runs after sign-in. No new task or system service is created.
+
+Use a separate, stable directory for the two control scripts. Build a clean pinned checkout in a fresh `%LOCALAPPDATA%\DesktopCommanderFork\stage-rc01` directory. Run these checks from the control checkout in PowerShell 7.
+
+```powershell
+$slot = 'stage-rc01'
+$folder = Join-Path $env:LOCALAPPDATA "DesktopCommanderFork\$slot"
+$revision = git -C $folder rev-parse HEAD
+$control = Resolve-Path .\scripts\remote\windows-rc.ps1
+& $control -Mode Status
+& $control -Mode Prepare -Slot $slot -Revision $revision
+& $control -Mode Enable -Slot $slot -Revision $revision -WhatIf
+```
+
+Check the revision against your intended release. Prepare records a SHA-256 digest of the local build and package manifests. It does not authenticate the publisher or hash installed dependencies. Keep both release directories unchanged. To select the candidate for the next sign-in, repeat Enable without `-WhatIf`. This backs up the task action and selects the launcher. Restore the original task action with `& $control -Mode Restore`. Neither command restarts the running connector. Never run two launchers on the same profile.
+
+The launcher verifies the digest before starting. Two distinct healthy scans accept a release. After three minutes a fresh, idle, unhealthy connector with a readable journal can be stopped for rollback. Stale or missing telemetry cannot justify stopping a worker. If startup fails or the supervisor exhausts its retries, the launcher attempts the last accepted build or the official installation once. A normal stop or live profile lock suppresses fallback. The official build cannot replay pending results. Review `activation.json` for the selection and rollback reason.
+
+### Repeat the release checks
+
+From the built checkout run the following with a new report path.
+
+```bash
+node --test test/test-remote-recovery-health.js test/test-remote-release.js
+node test/probe-installed-remote.mjs
+node test/soak-remote.mjs soak-report.json
+```
+
+The probe launches a real supervised worker in a temporary home. The 24-hour test issues four local MCP file reads per minute. A loopback service rejects two delivery attempts every 60 batches. Passing requires 24 hours, at least 1,400 batches, gaps under 180 seconds, correct contents, matching read, commit and confirmation counts, and no new sign-in. Append `--smoke` for one batch. The loopback service cannot measure live cloud availability, a real reboot or user traffic.
 
 ### Repeat the delivery comparison
 
